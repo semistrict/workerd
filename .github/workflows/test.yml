@@ -26,12 +26,6 @@ jobs:
     name: test (${{ matrix.os-name }})
     steps:
       - uses: actions/checkout@v3
-      - name: Cache
-        id: cache
-        uses: actions/cache@v3
-        with:
-          path: ~/bazel-disk-cache
-          key: ${{ runner.os }}-${{ runner.arch }}-bazel-disk-cache
       - name: Setup Linux
         if: runner.os == 'Linux'
         # Install dependencies, including clang via through LLVM APT repository. Note that this
@@ -78,10 +72,10 @@ jobs:
       # affect a small proportion of test runs.
       - name: Bazel build
         run: |
-            bazelisk test --disk_cache=~/bazel-disk-cache --remote_cache=https://bazel:${{ secrets.BAZEL_CACHE_KEY }}@bazel-remote-cache.devprod.cloudflare.dev --remote_download_minimal --remote_timeout=30 --verbose_failures //src/workerd/server:server-test
+            bazelisk test --remote_cache=https://bazel:${{ secrets.BAZEL_CACHE_KEY }}@bazel-remote-cache.devprod.cloudflare.dev --remote_download_minimal --remote_timeout=30 --verbose_failures //src/workerd/server:server-test
       - name: Bazel tests
         run: |
-            bazelisk test --disk_cache=~/bazel-disk-cache --remote_cache=https://bazel:${{ secrets.BAZEL_CACHE_KEY }}@bazel-remote-cache.devprod.cloudflare.dev --remote_download_minimal --remote_timeout=30 --verbose_failures --keep_going --test_output=errors //...
+            bazelisk test --remote_cache=https://bazel:${{ secrets.BAZEL_CACHE_KEY }}@bazel-remote-cache.devprod.cloudflare.dev --remote_download_minimal --remote_timeout=30 --verbose_failures --keep_going --test_output=errors //...
       - name: Report disk usage
         if: success() || failure()
         shell: bash
@@ -89,7 +83,7 @@ jobs:
             BAZEL_OUTPUT_BASE=$(bazel info --ui_event_filters=-WARNING output_base)
             BAZEL_REPOSITORY_CACHE=$(bazel info --ui_event_filters=-WARNING repository_cache)
             echo "Bazel cache usage statistics"
-            du -hs -t 1 ~/bazel-disk-cache/* $BAZEL_REPOSITORY_CACHE
+            du -hs -t 1 $BAZEL_REPOSITORY_CACHE
             echo "Bazel output usage statistics"
             du -hs -t 1 $BAZEL_OUTPUT_BASE
             echo "Workspace usage statistics"
