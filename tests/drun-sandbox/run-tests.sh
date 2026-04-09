@@ -30,7 +30,13 @@ run_server_test() {
   if $started; then
     result=$(curl -s --max-time 8 "http://localhost:$p/" 2>/dev/null)
   fi
-  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
+  kill "$pid" 2>/dev/null
+  # Use timeout on wait to avoid hanging on V8 shutdown crashes.
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null && [ $waited -lt 5 ]; do
+    sleep 0.1; ((waited++))
+  done
+  kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
   echo "$result"
 }
 

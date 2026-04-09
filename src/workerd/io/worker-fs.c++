@@ -882,6 +882,472 @@ class FileImpl final: public File {
 using ReadableDirectory = DirectoryBase<false>;
 using WritableDirectory = DirectoryBase<true>;
 
+// =======================================================================================
+// Disk-backed File and Directory implementations
+//
+// These delegate to real filesystem operations via kj::ReadableFile / kj::ReadableDirectory
+// (and optionally kj::File / kj::Directory for writes). Used by drun to expose the host
+// filesystem through the VFS so that node:fs "just works" with real paths.
+
+class DiskBackedFile final: public File {
+ public:
+  DiskBackedFile(kj::Own<const kj::ReadableFile> readable,
+                 kj::Maybe<kj::Own<const kj::File>> writable)
+      : readable(kj::mv(readable)),
+        writable(kj::mv(writable)) {}
+
+  kj::Maybe<FsError> setLastModified(jsg::Lock& js, kj::Date date) override {
+    // kj's filesystem API doesn't expose utime; treat as no-op.
+    return kj::none;
+  }
+
+  Stat stat(jsg::Lock& js) override {
+    auto meta = readable->stat();
+    auto size = static_cast<uint64_t>(meta.size);
+    return Stat{
+      .type = FsType::FILE,
+      .size = static_cast<uint32_t>(kj::min(size, static_cast<uint64_t>(kj::maxValue))),
+      .lastModified = meta.lastModified,
+      .created = meta.lastModified,  // kj doesn't expose creation time separately
+      .writable = writable != kj::none,
+    };
+  }
+
+  uint32_t read(jsg::Lock& js, uint32_t offset, kj::ArrayPtr<kj::byte> buffer) const override {
+    if (buffer.size() == 0) return 0;
+    auto bytesRead = readable->read(offset, buffer);
+    return static_cast<uint32_t>(bytesRead);
+  }
+
+  kj::OneOf<FsError, uint32_t> write(
+      jsg::Lock& js, uint32_t offset, kj::ArrayPtr<const kj::byte> data) override {
+    KJ_IF_SOME(w, writable) {
+      w->write(offset, data);
+      return static_cast<uint32_t>(data.size());
+    }
+    return FsError::READ_ONLY;
+  }
+
+  kj::Maybe<FsError> resize(jsg::Lock& js, uint32_t size) override {
+    KJ_IF_SOME(w, writable) {
+      w->truncate(size);
+      return kj::none;
+    }
+    return FsError::READ_ONLY;
+  }
+
+  kj::Maybe<FsError> fill(jsg::Lock& js, kj::byte value,
+                           kj::Maybe<uint32_t> offset) override {
+    KJ_IF_SOME(w, writable) {
+      auto meta = readable->stat();
+      auto start = offset.orDefault(0);
+      if (start >= meta.size) return kj::none;
+      auto len = meta.size - start;
+      auto buf = kj::heapArray<kj::byte>(len);
+      buf.asPtr().fill(value);
+      w->write(start, buf);
+      return kj::none;
+    }
+    return FsError::READ_ONLY;
+  }
+
+  kj::OneOf<FsError, kj::Rc<File>> clone(jsg::Lock& js) override {
+    // Clone reads the full file into an in-memory copy.
+    auto data = readable->readAllBytes();
+    auto file = File::newWritable(js, data.size());
+    if (data.size() > 0) {
+      (void)file->write(js, 0, data);
+    }
+    return kj::mv(file);
+  }
+
+  kj::Maybe<FsError> replace(jsg::Lock& js, kj::Rc<File> file) override {
+    KJ_IF_SOME(w, writable) {
+      auto srcStat = file->stat(js);
+      w->truncate(0);
+      if (srcStat.size > 0) {
+        auto buf = kj::heapArray<kj::byte>(srcStat.size);
+        auto bytesRead = file->read(js, 0, buf);
+        w->write(0, buf.first(bytesRead));
+      }
+      return kj::none;
+    }
+    return FsError::READ_ONLY;
+  }
+
+  kj::StringPtr getUniqueId(jsg::Lock& js) const override {
+    KJ_IF_SOME(id, maybeUniqueId) {
+      return id;
+    }
+    auto id = randomUUID(kj::none);
+    auto& ref = maybeUniqueId.emplace(kj::mv(id));
+    return ref;
+  }
+
+  kj::StringPtr jsgGetMemoryName() const override { return "DiskBackedFile"_kj; }
+  size_t jsgGetMemorySelfSize() const override { return sizeof(DiskBackedFile); }
+  void jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const override {}
+
+ private:
+  kj::Own<const kj::ReadableFile> readable;
+  kj::Maybe<kj::Own<const kj::File>> writable;
+  mutable kj::Maybe<kj::String> maybeUniqueId;
+};
+
+class DiskBackedDirectory final: public Directory {
+ public:
+  DiskBackedDirectory(kj::Own<const kj::ReadableDirectory> readable,
+                      kj::Maybe<kj::Own<const kj::Directory>> writable)
+      : readable(kj::mv(readable)),
+        writable(kj::mv(writable)) {}
+
+  kj::Maybe<kj::OneOf<FsError, Stat>> stat(jsg::Lock& js, kj::PathPtr ptr) override {
+    if (ptr.size() == 0) {
+      return kj::OneOf<FsError, Stat>(Stat{
+        .type = FsType::DIRECTORY,
+        .size = 0,
+        .writable = writable != kj::none,
+      });
+    }
+
+    // For multi-component paths, try opening as a subdirectory first (O(1) via
+    // runCatchingExceptions instead of O(n) listEntries scan). If it throws,
+    // it's a file — fall through.
+    if (ptr.size() > 1) {
+      auto firstComponent = kj::Path({kj::str(ptr[0])});
+      kj::Maybe<kj::Own<const kj::ReadableDirectory>> maybeSubdir;
+      KJ_IF_SOME(ex, kj::runCatchingExceptions([&]() {
+        maybeSubdir = readable->tryOpenSubdir(firstComponent);
+      })) {
+        (void)ex;  // Not a directory — multi-component path can't continue.
+        return kj::none;
+      }
+      KJ_IF_SOME(subdir, maybeSubdir) {
+        auto child = kj::rc<DiskBackedDirectory>(kj::mv(subdir), openWritableSubdir(firstComponent));
+        return child->stat(js, ptr.slice(1, ptr.size()));
+      }
+      return kj::none;
+    }
+
+    // Single component — try subdir first (O(1) with exception guard), then file.
+    // Directories must be checked first because kj's tryOpenFile may succeed on
+    // directories on some platforms.
+    auto kjPath = kj::Path({kj::str(ptr[0])});
+    {
+      kj::Maybe<kj::Own<const kj::ReadableDirectory>> maybeSubdir;
+      KJ_IF_SOME(ex, kj::runCatchingExceptions([&]() {
+        maybeSubdir = readable->tryOpenSubdir(kjPath);
+      })) { (void)ex; }
+      if (maybeSubdir != kj::none) {
+        return kj::OneOf<FsError, Stat>(Stat{
+          .type = FsType::DIRECTORY, .size = 0,
+          .writable = writable != kj::none,
+        });
+      }
+    }
+    KJ_IF_SOME(file, readable->tryOpenFile(kjPath)) {
+      auto meta = file->stat();
+      if (meta.type == kj::FsNode::Type::SYMLINK) {
+        return kj::OneOf<FsError, Stat>(Stat{
+          .type = FsType::SYMLINK, .size = 0,
+          .writable = writable != kj::none,
+        });
+      }
+      return kj::OneOf<FsError, Stat>(Stat{
+        .type = FsType::FILE,
+        .size = static_cast<uint32_t>(kj::min(meta.size,
+            static_cast<uint64_t>(kj::maxValue))),
+        .lastModified = meta.lastModified,
+        .created = meta.lastModified,
+        .writable = writable != kj::none,
+      });
+    }
+    return kj::none;
+  }
+
+  size_t count(jsg::Lock& js, kj::Maybe<FsType> typeFilter) override {
+    ensureCached();
+    auto& entries = KJ_ASSERT_NONNULL(cachedEntries);
+    KJ_IF_SOME(filter, typeFilter) {
+      size_t n = 0;
+      for (auto& entry : entries) {
+        KJ_SWITCH_ONEOF(entry.value) {
+          KJ_CASE_ONEOF(f, kj::Rc<File>) { if (filter == FsType::FILE) n++; }
+          KJ_CASE_ONEOF(d, kj::Rc<Directory>) { if (filter == FsType::DIRECTORY) n++; }
+          KJ_CASE_ONEOF(s, kj::Rc<SymbolicLink>) { if (filter == FsType::SYMLINK) n++; }
+        }
+      }
+      return n;
+    }
+    return entries.size();
+  }
+
+  Entry* begin() override {
+    ensureCached();
+    return KJ_ASSERT_NONNULL(cachedEntries).begin();
+  }
+  Entry* end() override {
+    ensureCached();
+    return KJ_ASSERT_NONNULL(cachedEntries).end();
+  }
+  const Entry* begin() const override {
+    const_cast<DiskBackedDirectory*>(this)->ensureCached();
+    return KJ_ASSERT_NONNULL(cachedEntries).begin();
+  }
+  const Entry* end() const override {
+    const_cast<DiskBackedDirectory*>(this)->ensureCached();
+    return KJ_ASSERT_NONNULL(cachedEntries).end();
+  }
+
+  kj::Maybe<kj::OneOf<FsError, kj::Rc<File>, kj::Rc<Directory>, kj::Rc<SymbolicLink>>>
+  tryOpen(jsg::Lock& js, kj::PathPtr path, OpenOptions options) override {
+    using Result = kj::OneOf<FsError, kj::Rc<File>, kj::Rc<Directory>, kj::Rc<SymbolicLink>>;
+
+    if (path.size() == 0) {
+      kj::Rc<Directory> self = kj::rc<DiskBackedDirectory>(
+          readable->clone(), cloneWritable());
+      return kj::Maybe<Result>(Result(kj::mv(self)));
+    }
+
+    auto firstComponent = kj::Path({kj::str(path[0])});
+
+    // Try opening as a subdirectory first (O(1) with exception guard).
+    kj::Maybe<kj::Own<const kj::ReadableDirectory>> maybeSubdir;
+    KJ_IF_SOME(ex, kj::runCatchingExceptions([&]() {
+      maybeSubdir = readable->tryOpenSubdir(firstComponent);
+    })) { (void)ex; }
+
+    KJ_IF_SOME(subdir, maybeSubdir) {
+      auto diskDir = kj::rc<DiskBackedDirectory>(
+          kj::mv(subdir), openWritableSubdir(firstComponent));
+      if (path.size() == 1) {
+        kj::Rc<Directory> d = kj::mv(diskDir);
+        return kj::Maybe<Result>(Result(kj::mv(d)));
+      }
+      return diskDir->tryOpen(js, path.slice(1, path.size()), options);
+    }
+
+    if (path.size() == 1) {
+      // Check for symlink (before following).
+      KJ_IF_SOME(lstatResult, readable->tryLstat(firstComponent)) {
+        if (lstatResult.type == kj::FsNode::Type::SYMLINK && !options.followLinks) {
+          return kj::Maybe<Result>(Result(readDiskSymlink(firstComponent)));
+        }
+      }
+
+      // Try opening as a file (follows symlinks by default in kj).
+      KJ_IF_SOME(file, readable->tryOpenFile(firstComponent)) {
+        kj::Rc<File> f = kj::rc<DiskBackedFile>(
+            kj::mv(file), openWritableFile(firstComponent));
+        return kj::Maybe<Result>(Result(kj::mv(f)));
+      }
+    }
+
+    // If createAs is specified and this is the last component, try to create.
+    if (path.size() == 1) {
+      KJ_IF_SOME(createType, options.createAs) {
+        KJ_IF_SOME(w, writable) {
+          switch (createType) {
+            case FsType::FILE: {
+              auto wFile = w->openFile(firstComponent,
+                  kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+              auto rFile = readable->openFile(firstComponent);
+              kj::Rc<File> f = kj::rc<DiskBackedFile>(kj::mv(rFile), kj::mv(wFile));
+              return kj::Maybe<Result>(Result(kj::mv(f)));
+            }
+            case FsType::DIRECTORY: {
+              KJ_IF_SOME(wDir, w->tryOpenSubdir(firstComponent,
+                  kj::WriteMode::CREATE | kj::WriteMode::MODIFY)) {
+                auto rDir = readable->openSubdir(firstComponent);
+                kj::Rc<Directory> d = kj::rc<DiskBackedDirectory>(kj::mv(rDir), kj::mv(wDir));
+                return kj::Maybe<Result>(Result(kj::mv(d)));
+              }
+              return Result(FsError::FAILED);
+            }
+            case FsType::SYMLINK:
+              return Result(FsError::NOT_SUPPORTED);
+          }
+        }
+        return Result(FsError::READ_ONLY);
+      }
+    }
+
+    return kj::none;
+  }
+
+  kj::Maybe<FsError> add(jsg::Lock& js, kj::StringPtr name, Item entry) override {
+    KJ_IF_SOME(w, writable) {
+      KJ_SWITCH_ONEOF(entry) {
+        KJ_CASE_ONEOF(file, kj::Rc<File>) {
+          auto path = kj::Path({kj::str(name)});
+          auto outFile = w->openFile(path,
+              kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+          auto info = file->stat(js);
+          if (info.size > 0) {
+            auto buf = kj::heapArray<kj::byte>(info.size);
+            auto bytesRead = file->read(js, 0, buf);
+            outFile->write(0, buf.first(bytesRead));
+          }
+          cachedEntries = kj::none;
+          return kj::none;
+        }
+        KJ_CASE_ONEOF(dir, kj::Rc<Directory>) {
+          auto path = kj::Path({kj::str(name)});
+          w->tryOpenSubdir(path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+          cachedEntries = kj::none;
+          return kj::none;
+        }
+        KJ_CASE_ONEOF(link, kj::Rc<SymbolicLink>) {
+          auto linkPath = kj::Path({kj::str(name)});
+          auto target = kj::str("/", link->getTargetPath().toString());
+          w->symlink(linkPath, target, kj::WriteMode::CREATE);
+          cachedEntries = kj::none;
+          return kj::none;
+        }
+      }
+      KJ_UNREACHABLE;
+    }
+    return FsError::READ_ONLY;
+  }
+
+  kj::OneOf<FsError, bool> remove(
+      jsg::Lock& js, kj::PathPtr path, RemoveOptions options) override {
+    KJ_IF_SOME(w, writable) {
+      auto kjPath = kj::Path(KJ_MAP(p, path) { return kj::str(p); });
+      if (options.recursive) {
+        // kj::Directory::tryRemove only removes empty dirs. For recursive,
+        // we need to walk the tree. Use tryOpenSubdir to check if it's a dir.
+        kj::Maybe<kj::Own<const kj::Directory>> maybeDir;
+        KJ_IF_SOME(ex, kj::runCatchingExceptions([&]() {
+          maybeDir = w->tryOpenSubdir(kjPath, kj::WriteMode::MODIFY);
+        })) { (void)ex; }
+        KJ_IF_SOME(dir, maybeDir) {
+          removeRecursive(dir);
+        }
+      }
+      bool result = w->tryRemove(kjPath);
+      if (result) {
+        cachedEntries = kj::none;
+      }
+      return result;
+    }
+    return FsError::READ_ONLY;
+  }
+
+  kj::StringPtr getUniqueId(jsg::Lock& js) const override {
+    KJ_IF_SOME(id, maybeUniqueId) {
+      return id;
+    }
+    auto id = randomUUID(kj::none);
+    auto& ref = maybeUniqueId.emplace(kj::mv(id));
+    return ref;
+  }
+
+  kj::StringPtr jsgGetMemoryName() const override { return "DiskBackedDirectory"_kj; }
+  size_t jsgGetMemorySelfSize() const override { return sizeof(DiskBackedDirectory); }
+  void jsgGetMemoryInfo(jsg::MemoryTracker& tracker) const override {}
+
+ private:
+  kj::Own<const kj::ReadableDirectory> readable;
+  kj::Maybe<kj::Own<const kj::Directory>> writable;
+  mutable kj::Maybe<kj::String> maybeUniqueId;
+  mutable kj::Maybe<kj::HashMap<kj::String, Item>> cachedEntries;
+
+  kj::Maybe<kj::Own<const kj::Directory>> cloneWritable() const {
+    KJ_IF_SOME(w, writable) {
+      return w->clone();
+    }
+    return kj::none;
+  }
+
+  // Helpers to open writable handles, returning kj::none if read-only.
+  kj::Maybe<kj::Own<const kj::File>> openWritableFile(kj::PathPtr path) const {
+    KJ_IF_SOME(w, writable) {
+      return w->tryOpenFile(path, kj::WriteMode::MODIFY);
+    }
+    return kj::none;
+  }
+
+  kj::Maybe<kj::Own<const kj::Directory>> openWritableSubdir(kj::PathPtr path) const {
+    KJ_IF_SOME(w, writable) {
+      kj::Maybe<kj::Own<const kj::Directory>> result;
+      KJ_IF_SOME(ex, kj::runCatchingExceptions([&]() {
+        result = w->tryOpenSubdir(path, kj::WriteMode::MODIFY);
+      })) { (void)ex; }
+      return kj::mv(result);
+    }
+    return kj::none;
+  }
+
+  kj::Rc<SymbolicLink> readDiskSymlink(kj::PathPtr path) const {
+    auto target = readable->readlink(path);
+    kj::StringPtr targetStr = target;
+    if (targetStr.startsWith("/")) targetStr = targetStr.slice(1);
+    auto targetPath = kj::Path::parse(targetStr);
+    return kj::rc<SymbolicLink>(
+        kj::rc<DiskBackedDirectory>(readable->clone(), cloneWritable()),
+        kj::mv(targetPath));
+  }
+
+  static void removeRecursive(const kj::Own<const kj::Directory>& dir) {
+    for (auto& entry : dir->listEntries()) {
+      auto childPath = kj::Path({kj::str(entry.name)});
+      if (entry.type == kj::FsNode::Type::DIRECTORY) {
+        KJ_IF_SOME(child, dir->tryOpenSubdir(childPath, kj::WriteMode::MODIFY)) {
+          removeRecursive(child);
+        }
+      }
+      dir->tryRemove(childPath);
+    }
+  }
+
+  // Lazy cache for begin()/end() iteration. Only populated when iteration is
+  // actually needed (readdir). Each entry wraps a DiskBacked* on demand rather
+  // than eagerly opening every file handle in the directory.
+  void ensureCached() {
+    if (cachedEntries != kj::none) return;
+
+    kj::HashMap<kj::String, Item> entries;
+    for (auto& diskEntry : readable->listEntries()) {
+      auto name = kj::str(diskEntry.name);
+      auto childPath = kj::Path({kj::str(name)});
+      switch (diskEntry.type) {
+        case kj::FsNode::Type::FILE: {
+          KJ_IF_SOME(file, readable->tryOpenFile(childPath)) {
+            kj::Rc<File> f = kj::rc<DiskBackedFile>(
+                kj::mv(file), openWritableFile(childPath));
+            entries.insert(kj::mv(name), kj::mv(f));
+          }
+          break;
+        }
+        case kj::FsNode::Type::DIRECTORY: {
+          kj::Maybe<kj::Own<const kj::ReadableDirectory>> maybeDir;
+          KJ_IF_SOME(ex, kj::runCatchingExceptions([&]() {
+            maybeDir = readable->tryOpenSubdir(childPath);
+          })) { (void)ex; }
+          KJ_IF_SOME(dir, maybeDir) {
+            kj::Rc<Directory> d = kj::rc<DiskBackedDirectory>(
+                kj::mv(dir), openWritableSubdir(childPath));
+            entries.insert(kj::mv(name), kj::mv(d));
+          }
+          break;
+        }
+        case kj::FsNode::Type::SYMLINK: {
+          entries.insert(kj::mv(name), readDiskSymlink(childPath));
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    cachedEntries = kj::mv(entries);
+  }
+
+};
+
+// End disk-backed implementations
+// =======================================================================================
+
 class VirtualFileSystemImpl;
 
 class FdHandle final {
@@ -925,6 +1391,10 @@ class VirtualFileSystemImpl final: public VirtualFileSystem {
 
   const jsg::Url& getDevRoot() const override {
     return fsMap->getDevRoot();
+  }
+
+  const kj::Maybe<kj::Path>& getDefaultCwd() const override {
+    return fsMap->getDefaultCwd();
   }
 
   kj::OneOf<FsError, kj::Rc<OpenedFile>> openFd(
@@ -1278,6 +1748,12 @@ kj::Own<VirtualFileSystem> newWorkerFileSystem(kj::Own<FsMap> fsMap,
   builder.addPath(fsMap->getTempPath(), getTmpDirectoryImpl());
   builder.addPath(fsMap->getDevPath(), getDevDirectory());
   return newVirtualFileSystem(kj::mv(fsMap), builder.finish(), kj::mv(observer));
+}
+
+kj::Rc<Directory> newDiskBackedDirectory(
+    kj::Own<const kj::ReadableDirectory> readable,
+    kj::Maybe<kj::Own<const kj::Directory>> writable) {
+  return kj::rc<DiskBackedDirectory>(kj::mv(readable), kj::mv(writable));
 }
 
 kj::Rc<Directory> getTmpDirectoryImpl() {

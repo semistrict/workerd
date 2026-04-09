@@ -4481,12 +4481,15 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
   auto observer = kj::atomicRefcounted<IsolateObserver>();
   auto limitEnforcer = kj::refcounted<NullIsolateLimitEnforcer>();
 
-  // Create the FsMap that will be used to map known file system
-  // roots to configurable locations.
-  // TODO(node-fs): This is set up to allow users to configure the "mount"
-  // points for known roots but we currently do not expose that in the
-  // config. So for now this just uses the defaults.
-  auto workerFs = newWorkerFileSystem(kj::heap<FsMap>(), getBundleDirectory(def.source));
+  // Create the VirtualFileSystem. If a custom factory has been set (e.g. by drun
+  // to inject disk-backed directories), use that; otherwise use the default.
+  auto bundleDir = getBundleDirectory(def.source);
+  kj::Own<VirtualFileSystem> workerFs = [&]() -> kj::Own<VirtualFileSystem> {
+    KJ_IF_SOME(factory, vfsFactory) {
+      return factory(kj::mv(bundleDir));
+    }
+    return newWorkerFileSystem(kj::heap<FsMap>(), kj::mv(bundleDir));
+  }();
 
   // TODO(soon): Either make python workers support the new module registry before
   // NMR is defaulted on, or disable NMR by default when python workers are enabled.

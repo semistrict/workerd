@@ -1015,20 +1015,60 @@ jsg::Optional<kj::String> FileSystemModule::mkdir(
       if (!stat.writable) {
         node::THROW_ERR_UV_EPERM(js, "mkdir"_kj);
       }
-      auto dir = workerd::Directory::newWritable(js);
-      KJ_IF_SOME(err, current->add(js, part, dir.addRef())) {
-        throwFsError(js, err, "mkdir"_kj);
+      // Try to create via tryOpen with createAs first (this produces a directory
+      // of the correct type, e.g. disk-backed when the parent is disk-backed).
+      KJ_IF_SOME(created, current->tryOpen(js, kj::Path({part}),
+          {.createAs = workerd::FsType::DIRECTORY})) {
+        KJ_SWITCH_ONEOF(created) {
+          KJ_CASE_ONEOF(dir, kj::Rc<workerd::Directory>) {
+            current = kj::mv(dir);
+          }
+          KJ_CASE_ONEOF(err, workerd::FsError) {
+            throwFsError(js, err, "mkdir"_kj);
+          }
+          KJ_CASE_ONEOF(file, kj::Rc<workerd::File>) {
+            node::THROW_ERR_UV_ENOTDIR(js, "mkdir"_kj);
+          }
+          KJ_CASE_ONEOF(link, kj::Rc<workerd::SymbolicLink>) {
+            node::THROW_ERR_UV_ENOTDIR(js, "mkdir"_kj);
+          }
+        }
+      } else {
+        // Fallback: create in-memory directory and add it.
+        auto dir = workerd::Directory::newWritable(js);
+        KJ_IF_SOME(err, current->add(js, part, dir.addRef())) {
+          throwFsError(js, err, "mkdir"_kj);
+        }
+        current = kj::mv(dir);
       }
-      current = kj::mv(dir);
       if (createdPath == kj::none) {
         createdPath = currentPath.toString(true);
       }
     }
 
-    // Now that we have the parent directory, let's try creating the new directory.
-    auto newDir = workerd::Directory::newWritable(js);
-    KJ_IF_SOME(err, current->add(js, name.toString(false), kj::mv(newDir))) {
-      throwFsError(js, err, "mkdir"_kj);
+    // Now that we have the parent directory, let's try creating the final directory.
+    KJ_IF_SOME(created, current->tryOpen(js, kj::Path({name.toString(false)}),
+        {.createAs = workerd::FsType::DIRECTORY})) {
+      KJ_SWITCH_ONEOF(created) {
+        KJ_CASE_ONEOF(dir, kj::Rc<workerd::Directory>) {
+          // Directory created successfully.
+        }
+        KJ_CASE_ONEOF(err, workerd::FsError) {
+          throwFsError(js, err, "mkdir"_kj);
+        }
+        KJ_CASE_ONEOF(file, kj::Rc<workerd::File>) {
+          node::THROW_ERR_UV_ENOTDIR(js, "mkdir"_kj);
+        }
+        KJ_CASE_ONEOF(link, kj::Rc<workerd::SymbolicLink>) {
+          node::THROW_ERR_UV_ENOTDIR(js, "mkdir"_kj);
+        }
+      }
+    } else {
+      // Fallback for in-memory directories.
+      auto newDir = workerd::Directory::newWritable(js);
+      KJ_IF_SOME(err, current->add(js, name.toString(false), kj::mv(newDir))) {
+        throwFsError(js, err, "mkdir"_kj);
+      }
     }
 
     return kj::mv(createdPath);

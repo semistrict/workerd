@@ -21,6 +21,11 @@ namespace kj {
 class TlsContext;
 }
 
+namespace workerd {
+class VirtualFileSystem;
+class Directory;
+}
+
 namespace workerd::jsg {
 class V8System;
 }
@@ -88,6 +93,13 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   }
   void setPythonSnapshotDirectory(kj::Maybe<kj::Own<const kj::Directory>>&& dir) {
     pythonConfig.snapshotDirectory = kj::mv(dir);
+  }
+
+  // Set a factory function that creates the VirtualFileSystem for workers. When set,
+  // this overrides the default newWorkerFileSystem() call in makeWorkerImpl().
+  using VfsFactory = kj::Function<kj::Own<VirtualFileSystem>(kj::Rc<Directory> bundleDir)>;
+  void setVfsFactory(VfsFactory factory) {
+    vfsFactory = kj::mv(factory);
   }
 
   // Set the compatibility date to use for all workers. When set, workers in the config must NOT
@@ -171,6 +183,8 @@ class Server final: private kj::TaskSet::ErrorHandler, private ChannelTokenHandl
   kj::Maybe<kj::Own<InspectorServiceIsolateRegistrar>> inspectorIsolateRegistrar;
   kj::Maybe<kj::Own<kj::FdOutputStream>> controlOverride;
   kj::Maybe<kj::String> debugPortOverride;
+
+  kj::Maybe<VfsFactory> vfsFactory;
 
   struct GlobalContext;
   // General context needed to construct workers. Initialized early in run().

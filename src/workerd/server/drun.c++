@@ -29,6 +29,7 @@
 
 #include "server.h"
 
+#include <workerd/io/worker-fs.h>
 #include <workerd/jsg/setup.h>
 #include <workerd/rust/cxx-integration/lib.rs.h>
 #include <workerd/server/v8-platform-impl.h>
@@ -143,44 +144,6 @@ NetRule parseNetRule(kj::StringPtr entry) {
   return rule;
 }
 
-// Given a set of paths, resolve them to absolute kj::Paths and find the deepest
-// common ancestor directory. Returns the native string of that ancestor.
-kj::String commonAncestor(kj::Filesystem& fs, kj::ArrayPtr<kj::String> paths) {
-  if (paths.size() == 0) return kj::str(".");
-  if (paths.size() == 1) return kj::str(paths[0]);
-
-  // Resolve all paths to absolute.
-  auto cwd = fs.getCurrentPath();
-  auto resolved = KJ_MAP(p, paths) {
-    return cwd.evalNative(p);
-  };
-
-  // Walk the components of the first path, keeping only the common prefix.
-  auto& first = resolved[0];
-  size_t commonLen = first.size();
-
-  for (size_t i = 1; i < resolved.size(); i++) {
-    auto& other = resolved[i];
-    size_t len = kj::min(commonLen, other.size());
-    size_t match = 0;
-    for (size_t j = 0; j < len; j++) {
-      if (first[j] == other[j]) {
-        match = j + 1;
-      } else {
-        break;
-      }
-    }
-    commonLen = match;
-  }
-
-  if (commonLen == 0) {
-    return kj::str("/");
-  }
-
-  auto ancestor = first.slice(0, commonLen);
-  return ancestor.toNativeString(true);
-}
-
 class DrunMain {
  public:
   DrunMain(kj::ProcessContext& context): context(context) {}
@@ -255,8 +218,8 @@ class DrunMain {
   bool allowAll = false;
   bool envAllAll = false;  // -E: expose all env vars
   kj::Vector<kj::String> envKeys;  // --allow-env=KEY: specific keys
-  kj::Vector<kj::String> fsPaths;  // all paths from --allow-read and --allow-write
-  bool fsWritable = false;
+  kj::Vector<kj::String> readPaths;   // paths from --allow-read / -R
+  kj::Vector<kj::String> writePaths;  // paths from --allow-write / -W
   bool fsEnabled = false;
   bool netEnabled = false;
   kj::Vector<NetRule> netRules;  // parsed --allow-net rules
@@ -285,27 +248,25 @@ class DrunMain {
 
   kj::MainBuilder::Validity setAllowReadCwd() {
     fsEnabled = true;
-    fsPaths.add(kj::str("."));
+    readPaths.add(kj::str("."));
     return true;
   }
 
   kj::MainBuilder::Validity setAllowReadPaths(kj::StringPtr value) {
     fsEnabled = true;
-    parseCommaSeparated(value, fsPaths);
+    parseCommaSeparated(value, readPaths);
     return true;
   }
 
   kj::MainBuilder::Validity setAllowWriteCwd() {
     fsEnabled = true;
-    fsWritable = true;
-    fsPaths.add(kj::str("."));
+    writePaths.add(kj::str("."));
     return true;
   }
 
   kj::MainBuilder::Validity setAllowWritePaths(kj::StringPtr value) {
     fsEnabled = true;
-    fsWritable = true;
-    parseCommaSeparated(value, fsPaths);
+    parseCommaSeparated(value, writePaths);
     return true;
   }
 
@@ -437,8 +398,8 @@ class DrunMain {
       envAllAll = true;
       if (!fsEnabled) {
         fsEnabled = true;
-        fsWritable = true;
-        fsPaths.add(kj::str("."));
+        readPaths.add(kj::str("."));
+        writePaths.add(kj::str("."));
       }
     }
 
@@ -460,12 +421,6 @@ class DrunMain {
       moduleName = kj::str(fullPath.basename()[0]);
     } else {
       return kj::str("must specify either a script file or -e '<code>'");
-    }
-
-    // Determine the disk service root path.
-    kj::String diskRoot;
-    if (fsEnabled) {
-      diskRoot = commonAncestor(*fs, fsPaths.asPtr());
     }
 
     // Collect environment variable names.
@@ -509,15 +464,12 @@ class DrunMain {
       netEnabled = true;  // outbound worker implies network access via BACKEND
     }
 
-    // Count services: main + internet/deny + optional gateway backend + optional disk.
+    // Count services: main + internet/deny + optional gateway backend.
     uint serviceCount = 2;  // main + internet (or deny or custom outbound)
     if (hasCustomOutbound || (netEnabled && hasHttpRestrictions)) serviceCount++;  // backend
-    if (fsEnabled) serviceCount++;
 
     // Count bindings.
-    uint bindingCount = 0;
-    if (fsEnabled) bindingCount++;
-    bindingCount += envVarNames.size();
+    uint bindingCount = envVarNames.size();
 
     // Build the config.
     capnp::MallocMessageBuilder message;
@@ -535,18 +487,12 @@ class DrunMain {
       auto modules = worker.initModules(1);
       modules[0].setName(moduleName);
       modules[0].setEsModule(content);
-      worker.setCompatibilityDate("2024-09-23");
+      worker.setCompatibilityDate("2026-03-17");
       worker.initCompatibilityFlags(1).set(0, "nodejs_compat");
 
       if (bindingCount > 0) {
         auto bindings = worker.initBindings(bindingCount);
         uint bi = 0;
-
-        if (fsEnabled) {
-          bindings[bi].setName("FS");
-          bindings[bi].initService().setName("fs");
-          bi++;
-        }
         for (auto& name : envVarNames) {
           bindings[bi].setName(name);
           bindings[bi].setFromEnvironment(name);
@@ -691,16 +637,6 @@ class DrunMain {
       denyWorker.setCompatibilityDate("2024-09-23");
     }
 
-    // 3. Disk service.
-    if (fsEnabled) {
-      auto svc = services[si++];
-      svc.setName("fs");
-      auto disk = svc.initDisk();
-      disk.setPath(diskRoot);
-      disk.setWritable(fsWritable);
-      disk.setAllowDotfiles(false);
-    }
-
     // Socket.
     auto sockets = config.initSockets(1);
     {
@@ -731,6 +667,61 @@ class DrunMain {
 
     server->allowExperimental();
 
+    // Set up VFS factory to inject disk-backed directories for node:fs support.
+    if (fsEnabled) {
+      // Resolve all paths to absolute kj::Path objects.
+      struct DiskMount {
+        kj::Path absPath;
+        bool writable;
+      };
+      kj::Vector<DiskMount> mounts;
+
+      // Collect write paths first (so they can be merged with reads).
+      kj::HashSet<kj::String> writePathSet;
+      for (auto& p : writePaths) {
+        auto absPath = fs->getCurrentPath().evalNative(p);
+        writePathSet.insert(absPath.toString());
+        mounts.add(DiskMount{kj::mv(absPath), true});
+      }
+
+      // Add read-only paths that aren't already writable.
+      for (auto& p : readPaths) {
+        auto absPath = fs->getCurrentPath().evalNative(p);
+        if (writePathSet.find(absPath.toString()) == kj::none) {
+          mounts.add(DiskMount{kj::mv(absPath), false});
+        }
+      }
+
+      auto currentPath = fs->getCurrentPath().clone();
+      server->setVfsFactory([&fs = *fs,
+          mounts = mounts.releaseAsArray(),
+          currentPath = kj::mv(currentPath)]
+          (kj::Rc<workerd::Directory> bundleDir) mutable
+          -> kj::Own<workerd::VirtualFileSystem> {
+        auto fsMap = kj::heap<workerd::FsMap>();
+        fsMap->setDefaultCwd(currentPath.clone());
+        workerd::Directory::Builder builder;
+        builder.addPath(fsMap->getBundlePath(), kj::mv(bundleDir));
+        builder.addPath(fsMap->getTempPath(), workerd::getTmpDirectoryImpl());
+        builder.addPath(fsMap->getDevPath(), workerd::getDevDirectory());
+
+        // Mount disk-backed directories at their real paths.
+        for (auto& mount : mounts) {
+          kj::Maybe<kj::Own<const kj::Directory>> writableDir;
+          if (mount.writable) {
+            writableDir = fs.getRoot().openSubdir(mount.absPath.clone(),
+                kj::WriteMode::MODIFY);
+          }
+          auto readableDir = fs.getRoot().openSubdir(mount.absPath.clone());
+          auto diskDir = workerd::newDiskBackedDirectory(
+              kj::mv(readableDir), kj::mv(writableDir));
+          builder.addPath(mount.absPath.clone(), kj::mv(diskDir));
+        }
+
+        return workerd::newVirtualFileSystem(kj::mv(fsMap), builder.finish());
+      });
+    }
+
     if (!scriptMode) {
       // Print permission summary for server mode.
       context.warning(kj::str("Listening on http://localhost:", port));
@@ -756,11 +747,15 @@ class DrunMain {
         }
       }
       if (fsEnabled) {
-        if (fsWritable) {
-          perms.add(kj::str("read+write(", diskRoot, ")"));
-        } else {
-          perms.add(kj::str("read(", diskRoot, ")"));
+        kj::Vector<kj::String> fsSummary;
+        for (auto& p : readPaths) {
+          fsSummary.add(kj::str("r:", p));
         }
+        for (auto& p : writePaths) {
+          fsSummary.add(kj::str("rw:", p));
+        }
+        auto summaryParts = KJ_MAP(s, fsSummary) -> kj::StringPtr { return s; };
+        perms.add(kj::str("fs(", kj::strArray(summaryParts, ","), ")"));
       }
       if (envEnabled) {
         if (envAllAll) {

@@ -145,7 +145,16 @@ void ProcessModule::exitImpl(jsg::Lock& js, int code) {
 
 kj::String ProcessModule::getCwd(jsg::Lock& js) {
   KJ_IF_SOME(cwd, getCurrentWorkingDirectory()) {
-    return cwd.toString(true);
+    // Check if the cwd is still the default "/bundle". If so, check if the VFS
+    // has a configured default cwd (e.g. set by drun for real filesystem access).
+    auto cwdStr = cwd.toString(true);
+    if (cwdStr == "/bundle"_kj) {
+      auto& vfs = VirtualFileSystem::current(js);
+      KJ_IF_SOME(defaultCwd, vfs.getDefaultCwd()) {
+        return defaultCwd.toString(true);
+      }
+    }
+    return cwdStr;
   }
   return kj::str("/");
 }

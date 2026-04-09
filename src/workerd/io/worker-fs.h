@@ -4,6 +4,7 @@
 #include <workerd/jsg/url.h>
 
 #include <kj/common.h>
+#include <kj/filesystem.h>
 #include <kj/refcount.h>
 #include <kj/time.h>
 
@@ -589,6 +590,9 @@ class VirtualFileSystem {
   virtual const jsg::Url& getTmpRoot() const KJ_WARN_UNUSED_RESULT = 0;
   virtual const jsg::Url& getDevRoot() const KJ_WARN_UNUSED_RESULT = 0;
 
+  // Returns the configured default cwd, if set (e.g. by drun for disk access).
+  virtual const kj::Maybe<kj::Path>& getDefaultCwd() const KJ_WARN_UNUSED_RESULT = 0;
+
   // Get the current virtual file system for the current isolate lock.
   static const VirtualFileSystem& current(jsg::Lock&) KJ_WARN_UNUSED_RESULT;
 
@@ -734,10 +738,19 @@ class FsMap final {
 
 #undef DEFINE_METHODS_FOR_ROOTS
 
+  void setDefaultCwd(kj::Path cwd) {
+    defaultCwd = kj::mv(cwd);
+  }
+
+  const kj::Maybe<kj::Path>& getDefaultCwd() const {
+    return defaultCwd;
+  }
+
  private:
 #define DEFINE_FIELDS_FOR_ROOTS(name, _) kj::Maybe<jsg::Url> maybe##name##Root;
   KNOWN_VFS_ROOTS(DEFINE_FIELDS_FOR_ROOTS)
 #undef DEFINE_FIELDS_FOR_ROOTS
+  kj::Maybe<kj::Path> defaultCwd;
 };
 
 // An RAII object that stores the temporary directory items.
@@ -801,6 +814,12 @@ kj::Own<VirtualFileSystem> newWorkerFileSystem(kj::Own<FsMap> fsMap,
     kj::Rc<Directory> bundleDirectory,
     kj::Own<VirtualFileSystem::Observer> observer = kj::heap<VirtualFileSystem::Observer>())
     KJ_WARN_UNUSED_RESULT;
+
+// Creates a directory backed by a real filesystem directory. If writableDir is provided,
+// the directory supports write operations; otherwise it is read-only.
+kj::Rc<Directory> newDiskBackedDirectory(
+    kj::Own<const kj::ReadableDirectory> readableDir,
+    kj::Maybe<kj::Own<const kj::Directory>> writableDir = kj::none) KJ_WARN_UNUSED_RESULT;
 
 // Exposed only for testing purposes.
 kj::Rc<Directory> getTmpDirectoryImpl() KJ_WARN_UNUSED_RESULT;
