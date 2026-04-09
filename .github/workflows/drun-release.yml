@@ -1,0 +1,103 @@
+name: Build drun
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'drun-v*'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - title: linux-x64
+            os-name: Linux
+            image: ubuntu-24.04
+            bazel-config: release_linux
+            artifact-suffix: linux-x64
+          - title: linux-arm64
+            os-name: Linux
+            image: ubuntu-24.04-arm
+            bazel-config: release_linux
+            artifact-suffix: linux-arm64
+          - title: macOS-arm64
+            os-name: macOS
+            # For faster builds, switch to macos-15-xlarge (requires paid plan).
+            image: macos-15
+            bazel-config: release_macos
+            artifact-suffix: darwin-arm64
+    name: build (${{ matrix.title }})
+    runs-on: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          show-progress: false
+      - name: Cache
+        uses: actions/cache@v5
+        with:
+          path: ~/bazel-disk-cache
+          key: bazel-disk-cache-drun-${{ matrix.os-name }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', '.bazelrc', 'MODULE.bazel') }}
+      - name: Setup Runner
+        uses: ./.github/actions/setup-runner
+      - name: Setup lld on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew update
+          brew install lld
+          sudo ln -s -f $(brew --prefix lld)/bin/ld64.lld /usr/local/bin/ld64.lld
+          echo "build:macos --config=macos_lld_icf" >> .bazelrc
+      - name: Build drun
+        run: |
+          bazel build --strip=always --config=${{ matrix.bazel-config }} --config=ci //src/workerd/server:drun
+      - name: Compress binary
+        run: |
+          cp bazel-bin/src/workerd/server/drun /tmp/drun-${{ matrix.artifact-suffix }}
+          gzip -9N /tmp/drun-${{ matrix.artifact-suffix }}
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: drun-${{ matrix.artifact-suffix }}
+          path: /tmp/drun-${{ matrix.artifact-suffix }}.gz
+          if-no-files-found: error
+      - name: Report disk usage
+        if: always()
+        run: |
+          BAZEL_OUTPUT_BASE=$(bazel info output_base)
+          echo "Bazel cache usage statistics"
+          du -ms -t 1 ~/bazel-disk-cache/* 2>/dev/null || echo "No cache entries"
+          echo "Bazel output usage statistics"
+          du -ms -t 1 $BAZEL_OUTPUT_BASE
+      - name: Drop large cache files
+        if: always()
+        run: |
+          if [ -d ~/bazel-disk-cache ]; then
+            find ~/bazel-disk-cache -size +100M -type f -exec rm {} \;
+          fi
+      - name: Bazel shutdown
+        if: always()
+        run: bazel shutdown
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/drun-v')
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/artifacts
+          merge-multiple: true
+      - name: Create Release
+        uses: ncipollo/release-action@v1
+        with:
+          generateReleaseNotes: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: /tmp/artifacts/drun-*.gz
+          artifactContentType: application/gzip

@@ -81,6 +81,21 @@ wd_cc_binary(
     ],
 )
 
+wd_cc_binary(
+    name = "drun",
+    srcs = ["drun.c++"],
+    malloc = ":malloc",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":server",
+        ":v8-platform-impl",
+        ":workerd_capnp",
+        "//src/rust/cxx-integration",
+        "//src/workerd/util:autogate",
+        "//src/workerd/util:perfetto",
+    ],
+)
+
 wd_cc_library(
     name = "alarm-scheduler",
     srcs = [
