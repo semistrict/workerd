@@ -709,6 +709,11 @@ struct Worker {
     # a number of different extensions depending on the storage mode. (Currently, the main storage
     # is a file with the extension `.sqlite`, and in certain situations extra files with the
     # extensions `.sqlite-wal`, and `.sqlite-shm` may also be present.)
+
+    ratel @18 :UInt32;
+    # Durable Object data is stored in Ratel (CockroachDB fork) via a Unix socketpair.
+    # The value is the file descriptor number of the Ratel storage socket (typically 3,
+    # passed via ExtraFiles). The socket speaks HTTP/1.1 JSON for get/put/delete/list/deleteAll.
   }
 
   # TODO(someday): Support distributing objects across a cluster. At present, objects are always

@@ -181,13 +181,15 @@ Server::Server(kj::Filesystem& fs,
     kj::Network& network,
     kj::EntropySource& entropySource,
     Worker::LoggingOptions loggingOptions,
-    kj::Function<void(kj::String)> reportConfigError)
+    kj::Function<void(kj::String)> reportConfigError,
+    kj::LowLevelAsyncIoProvider* lowLevelProvider)
     : fs(fs),
       timer(timer),
       monotonicClock(monotonicClock),
       network(network),
       entropySource(entropySource),
       reportConfigError(kj::mv(reportConfigError)),
+      lowLevelProvider(lowLevelProvider),
       loggingOptions(loggingOptions),
       memoryCacheProvider(kj::heap<api::MemoryCacheProvider>(timer)),
       channelTokenHandler(*this),
@@ -1894,6 +1896,8 @@ class Server::WorkerService final: public Service,
     kj::Array<kj::Own<ActorClass>> actorClass;
     kj::Maybe<kj::Own<IoChannelFactory::SubrequestChannel>> cache;
     kj::Maybe<const kj::Directory&> actorStorage;
+    kj::Maybe<uint32_t> ratelStorageFd;
+    kj::LowLevelAsyncIoProvider* lowLevelProvider = nullptr;
     kj::Array<kj::Own<IoChannelFactory::SubrequestChannel>> tails;
     kj::Array<kj::Own<IoChannelFactory::SubrequestChannel>> streamingTails;
     kj::Array<kj::Rc<WorkerLoaderNamespace>> workerLoaders;
@@ -2056,7 +2060,7 @@ class Server::WorkerService final: public Service,
     auto linked = callback(*this, errorReporter);
 
     for (auto& ns: actorNamespaces) {
-      ns.value->link(linked.actorStorage);
+      ns.value->link(linked.actorStorage, linked.ratelStorageFd, linked.lowLevelProvider);
     }
 
     ioChannels = kj::mv(linked);
@@ -2235,7 +2239,20 @@ class Server::WorkerService final: public Service,
           containerEgressInterceptorImage(containerEgressInterceptorImage),
           waitUntilTasks(waitUntilTasks) {}
 
-    void link(kj::Maybe<const kj::Directory&> serviceActorStorage) {
+    void link(kj::Maybe<const kj::Directory&> serviceActorStorage,
+              kj::Maybe<uint32_t> ratelFdParam = kj::none,
+              kj::LowLevelAsyncIoProvider* lowLevelProvider = nullptr) {
+      // If ratel storage is configured and we have an I/O provider, create
+      // the capnp RPC client to the Go-side ActorStorage server.
+      KJ_IF_SOME(fd, ratelFdParam) {
+        KJ_REQUIRE(lowLevelProvider != nullptr,
+            "ratel storage requires a LowLevelAsyncIoProvider");
+        auto stream = lowLevelProvider->wrapSocketFd(
+            fd, kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
+        auto client = kj::heap<RatelCapnpClient>(kj::mv(stream));
+        ratelClient = kj::mv(client);
+      }
+
       KJ_IF_SOME(dir, serviceActorStorage) {
         KJ_IF_SOME(d, config.tryGet<Durable>()) {
           this->actorStorage.emplace(dir.openSubdir(
@@ -2808,6 +2825,13 @@ class Server::WorkerService final: public Service,
               return kj::heap<ActorSqlite>(kj::mv(db), outputGate,
                   [](SpanParent) -> kj::Promise<void> { return kj::READY_NOW; }, *sqliteHooks)
                   .attach(kj::mv(sqliteHooks));
+            } else KJ_IF_SOME(rc, ns.ratelClient) {
+              // Ratel storage: use capnp RPC to Go-side ActorStorage server.
+              // Pipeline getStage(actorId) to get a Stage::Client for this actor.
+              auto req = rc->bootstrap.getStageRequest();
+              req.setStableId(key);
+              auto stage = req.send().getStage();
+              return kj::heap<ActorCache>(kj::mv(stage), sharedLru, outputGate, hooks);
             } else {
               // Create an ActorCache backed by a fake, empty storage. Elsewhere, we configure
               // ActorCache never to flush, so this effectively creates in-memory storage.
@@ -2989,7 +3013,21 @@ class Server::WorkerService final: public Service,
 
     // Note: The Vfs, actorStorage, and ownAlarmScheduler must not be torn down until all actors
     // have been torn down, so we declare them before `actors`.
+    // Holds the capnp RPC connection to the Go-side ActorStorage server
+    // over the socketpair fd. Created in link() when ratel storage is configured.
+    struct RatelCapnpClient {
+      kj::Own<kj::AsyncIoStream> stream;
+      capnp::TwoPartyClient rpcSystem;
+      rpc::ActorStorage::Client bootstrap;
+
+      RatelCapnpClient(kj::Own<kj::AsyncIoStream> streamParam)
+          : stream(kj::mv(streamParam)),
+            rpcSystem(*stream),
+            bootstrap(rpcSystem.bootstrap().castAs<rpc::ActorStorage>()) {}
+    };
+
     kj::Maybe<ActorStorage> actorStorage;
+    kj::Maybe<kj::Own<RatelCapnpClient>> ratelClient;  // capnp RPC to Go
     kj::Maybe<kj::Own<AlarmScheduler>> ownAlarmScheduler;
 
     // Tracks the canceler and cleanup promise for a Docker container's lifecycle cleanup.
@@ -4791,7 +4829,10 @@ kj::Promise<kj::Own<Server::WorkerService>> Server::makeWorkerImpl(kj::StringPtr
       result.cache = kj::mv(out).lookup(*this);
     }
 
-    if (def.actorStorageConf.isLocalDisk()) {
+    if (def.actorStorageConf.isRatel()) {
+      result.ratelStorageFd = def.actorStorageConf.getRatel();
+      result.lowLevelProvider = this->lowLevelProvider;
+    } else if (def.actorStorageConf.isLocalDisk()) {
       kj::StringPtr diskName = def.actorStorageConf.getLocalDisk();
       KJ_IF_SOME(svc, this->services.find(def.actorStorageConf.getLocalDisk())) {
         auto diskSvc = dynamic_cast<DiskDirectoryService*>(svc.get());
@@ -5785,6 +5826,7 @@ kj::Promise<void> Server::startServices(jsg::V8System& v8System,
           goto validDurableObjectStorage;
         case config::Worker::DurableObjectStorage::IN_MEMORY:
         case config::Worker::DurableObjectStorage::LOCAL_DISK:
+        case config::Worker::DurableObjectStorage::RATEL:
           goto validDurableObjectStorage;
       }
       reportConfigError(kj::str("Encountered unknown durableObjectStorage type in service \"", name,
