@@ -1018,7 +1018,7 @@ test('cluster: a DO started by a forwarded request keeps its name', async () => 
 });
 
 test('cluster: killing the leader allows another node to take over', async () => {
-  await withCluster(2, async ({ nodes }) => {
+  await withCluster(2, async ({ nodes, bucket }) => {
     // Prime the DO on whichever node ends up leading it.
     const initial = await fetchJson(
       nodes[0].httpPort,
@@ -1097,6 +1097,15 @@ test('cluster: killing the leader allows another node to take over', async () =>
     assert.strictEqual(await facetAdd(p, 'takeover', 'a,b%2Fc'), 2);
     assert.strictEqual(await facetAdd(p, 'takeover', 'x'), 1);
     assert.strictEqual(await facetAdd(p, 'takeover', 'x,y'), 1);
+
+    if (CELLS) {
+      // The bucket names each lane's cell under the object's prefix
+      // (`cells.rs`): the root's, and each facet's that lives.
+      const lanes = (await bucket.list(`${objectPrefix(initial.body.id)}/cells/`))
+        .map((key) => key.slice(key.indexOf('/cells/') + '/cells/'.length))
+        .sort();
+      assert.deepStrictEqual(lanes, ['a/b%2Fc/db', 'a/db', 'db', 'x/db', 'x/y/db']);
+    }
   });
 });
 

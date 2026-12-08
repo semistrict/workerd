@@ -180,7 +180,7 @@ impl Cells {
 
     /// Where the cluster's bucket names `ns/actor`'s lanes' cells.
     fn lanes_key(&self, ns: &str, actor: &str) -> String {
-        format!("{}cells/", crate::object_prefix(ns, actor))
+        format!("{}/cells/", crate::object_prefix(ns, actor))
     }
 
     fn turn(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
