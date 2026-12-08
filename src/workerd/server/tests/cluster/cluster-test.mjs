@@ -736,7 +736,7 @@ class FakeS3 {
 // paths of a cladefs daemon and of its build's SQLite extension (cladefs's `bazel run
 // //tools/workerd:test`), every cluster of `withCluster` keeps its objects' databases in SQLite
 // cells: each node beside a cladefsd of its own, its host, with a WAL of its own, the hosts sharing
-// one bucket (a directory) and one KMS (a directory of fake keys). The nodes take their host's
+// one bucket (a directory), whose KMS keeps tenants' keys in it under one master key. The nodes take their host's
 // sockets and the extension from the environment (WORKERD_CLUSTER_CELLS_*), their config being one.
 const CELLS =
   env.CLUSTER_CELLS_CLADEFSD !== undefined &&
@@ -774,9 +774,7 @@ class CellsHost {
     const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
     const host = new CellsHost(dir);
     for (const sub of ['disk0', 'wal']) await mkdir(join(dir, sub));
-    for (const shared of ['cells-bucket', 'cells-kms']) {
-      await mkdir(join(root, shared), { recursive: true });
-    }
+    await mkdir(join(root, 'cells-bucket'), { recursive: true });
     const config = join(dir, 'cladefs.toml');
     await writeFile(
       config,
@@ -787,9 +785,6 @@ class CellsHost {
         'token = 1',
         '[bucket]',
         `url = "file://${join(root, 'cells-bucket')}/"`,
-        '[kms]',
-        `url = "local://${join(root, 'cells-kms')}"`,
-        'allow_local = true',
         // A fixed memory budget, as a test host's: the governor, which sizes one, needs the
         // host's cgroup v2 and capabilities a test's sandbox has none of.
         '[memory]',
@@ -804,6 +799,8 @@ class CellsHost {
     );
     const child = spawn(env.CLUSTER_CELLS_CLADEFSD, ['--config', config], {
       stdio: ['ignore', 'inherit', 'inherit'],
+      // The bucket KMS, every host's alike: tenants' keys in the bucket, wrapped by this one.
+      env: { ...env, CLADEFS_MASTER_KEY: '5a'.repeat(32) },
     });
     host.#child = child;
     host.#exited = new Promise((resolve) => child.once('exit', resolve));
