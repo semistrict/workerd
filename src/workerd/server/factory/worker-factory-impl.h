@@ -20,6 +20,7 @@
 
 #include <capnp/rpc-twoparty.h>
 #include <capnp/serialize.h>
+#include <kj/map.h>
 
 namespace workerd::server {
 
@@ -249,6 +250,12 @@ class ActorStorage::Impl final: public kj::Refcounted {
   kj::Own<const kj::Directory> sqliteDirectory;
   SqliteDatabase::Vfs vfs;
   kj::String uniqueKey;
+
+  // In a cluster on cladefs cells, the database open on each actor's cell (by its SQLite path),
+  // its actor's newest instance's. A cell's VFS keeps a rollback journal, where a connection of an
+  // instance gone (broken, or shut down), which lives on until its actor is destroyed, holds locks
+  // that block the next instance's writes; so opening a cell closes the database before it.
+  kj::HashMap<kj::String, SqliteDatabase*> openCells;
 
   // The facet index of the root actor `rootKey`, read from disk for one operation; none when it
   // does not exist (so no facet can have storage).
