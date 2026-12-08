@@ -223,6 +223,9 @@ pub mod ffi {
         facet_id: KjMaybe<u32>,
         /// The cluster replicates the actor's commits: each waits for `Committer::commit`.
         replicated: bool,
+        /// In a cluster whose objects' databases are cladefs SQLite cells (`ClusterConfig.cells`),
+        /// the name the actor's database opens by on the VFS `cladefs`, a grant's; empty otherwise.
+        cell: String,
     }
 
     /// What a channel token is for (`IoChannelFactory::ChannelTokenUsage`): restoring a stub over
@@ -654,6 +657,10 @@ pub mod ffi {
             parent_facet_id: KjMaybe<u32>,
             name: &str,
         ) -> Result<()>;
+        /// Loads the SQLite extension at `path` into workerd's SQLite, for the process: cladefs's,
+        /// whose VFS `cladefs` a cluster on cells opens objects' databases on
+        /// (`ClusterConfig.cells`).
+        fn sqlite_load_extension(path: &str) -> Result<()>;
         /// Replaces the storage of the facet `dst` (and its descendants') with a copy of the
         /// facet `src`'s, both facets of the actor numbered `parent_facet_id`.
         fn actor_storage_clone_facet(
@@ -1218,6 +1225,8 @@ pub mod ffi {
         ) -> Result<KjOwn<WorkerInterface>>;
         /// Whether the cluster replicates the namespace's actors.
         fn replicated(self: &ActorNamespaceHandle) -> bool;
+        /// Whether its objects' databases are cladefs SQLite cells (`ClusterConfig.cells`).
+        fn cells(self: &ActorNamespaceHandle) -> bool;
         /// Called as SQLite opens one of the namespace's files: fails once this instance's
         /// cluster lease has lapsed.
         fn check_open(self: &ActorNamespaceHandle) -> Result<()>;

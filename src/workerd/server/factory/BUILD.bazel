@@ -66,6 +66,8 @@ wd_cc_library(
     ],
     implementation_deps = [
         "//src/workerd/util:stream-utils",
+        # sqlite_load_extension (a cluster on cladefs cells).
+        "@sqlite3",
     ],
     linkstatic = CC_LIBRARY_LINKSTATIC,
     deps = [

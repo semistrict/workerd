@@ -358,6 +358,10 @@ void actor_storage_delete_facet(const ActorStorage& storage,
     ::rust::Str rootKey,
     kj::Maybe<uint32_t> parentFacetId,
     ::rust::Str name);
+// Loads the SQLite extension at `path` into this process's SQLite (cladefs's, for a cluster on
+// cells): it registers what it registers for good, a VFS among them.
+void sqlite_load_extension(::rust::Str path);
+
 void actor_storage_clone_facet(const ActorStorage& storage,
     ::rust::Str rootKey,
     kj::Maybe<uint32_t> parentFacetId,

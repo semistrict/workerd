@@ -626,7 +626,7 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
     size_t sqliteMaxMemoryPerProcessBytes,
     SqliteObserver& sqliteObserver,
     kj::Maybe<const ActorAccountLimits&> actorAccountLimits)
-    : vfs(vfs),
+    : vfs(&vfs),
       path(kj::mv(path)),
       readOnly(maybeMode == kj::none),
       sqliteObserver(sqliteObserver),
@@ -634,6 +634,23 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
       sqliteMaxMemoryPerProcessBytes(sqliteMaxMemoryPerProcessBytes),
       actorAccountLimits(actorAccountLimits) {
   init(maybeMode);
+}
+
+SqliteDatabase::SqliteDatabase(kj::StringPtr vfsName,
+    kj::StringPtr name,
+    kj::WriteMode mode,
+    size_t sqliteMaxMemoryBytes,
+    size_t sqliteMaxMemoryPerProcessBytes,
+    SqliteObserver& sqliteObserver,
+    kj::Maybe<const ActorAccountLimits&> actorAccountLimits)
+    : vfs(kj::str(vfsName)),
+      path(kj::Path({kj::str(name)})),
+      readOnly(false),
+      sqliteObserver(sqliteObserver),
+      sqliteMaxMemoryBytes(sqliteMaxMemoryBytes),
+      sqliteMaxMemoryPerProcessBytes(sqliteMaxMemoryPerProcessBytes),
+      actorAccountLimits(actorAccountLimits) {
+  init(mode);
 }
 
 void SqliteDatabase::init(kj::Maybe<kj::WriteMode> maybeMode) {
@@ -647,6 +664,20 @@ void SqliteDatabase::init(kj::Maybe<kj::WriteMode> maybeMode) {
   // sqlite3_close_v2 is safe to call on nullptr, so we should simply call this always, thus
   // cleaning up a partial db even when SQLITE_CALL_NODB throws.
   KJ_ON_SCOPE_FAILURE(sqlite3_close_v2(db));
+
+  KJ_IF_SOME(named, vfs.tryGet<kj::String>()) {
+    // A VFS registered elsewhere, which opens `path`, one name, its own way.
+    auto& mode = KJ_REQUIRE_NONNULL(maybeMode, "a database on a named VFS opens to write");
+    KJ_REQUIRE(
+        kj::has(mode, kj::WriteMode::MODIFY), "SQLite doesn't support create-exclusive mode");
+    int flags = SQLITE_OPEN_READWRITE;
+    if (kj::has(mode, kj::WriteMode::CREATE)) flags |= SQLITE_OPEN_CREATE;
+    SQLITE_CALL_NODB(sqlite3_open_v2(path.toString().cStr(), &db, flags, named.cStr()));
+    setupSecurity(db);
+    maybeDb = *db;
+    return;
+  }
+  auto& vfs = *this->vfs.get<const Vfs*>();
 
   KJ_IF_SOME(mode, maybeMode) {
     int flags = SQLITE_OPEN_READWRITE;
@@ -1092,7 +1123,24 @@ void SqliteDatabase::reset() {
         sqlite3_errstr(err));
 
     maybeDb = kj::none;
-    vfs.directory.remove(path);
+    KJ_SWITCH_ONEOF(vfs) {
+      KJ_CASE_ONEOF(own, const Vfs*) {
+        own->directory.remove(path);
+      }
+      KJ_CASE_ONEOF(named, kj::String) {
+        // No file to remove: the database is emptied in place, on a connection of its own, as
+        // SQLite documents (SQLITE_DBCONFIG_RESET_DATABASE, then VACUUM).
+        sqlite3* emptying = nullptr;
+        KJ_DEFER(sqlite3_close_v2(emptying));
+        SQLITE_CALL_NODB(sqlite3_open_v2(
+            path.toString().cStr(), &emptying, SQLITE_OPEN_READWRITE, named.cStr()));
+        SQLITE_CALL_NODB(
+            sqlite3_db_config(emptying, SQLITE_DBCONFIG_RESET_DATABASE, 1, (int*)nullptr));
+        SQLITE_CALL_NODB(sqlite3_exec(emptying, "VACUUM", nullptr, nullptr, nullptr));
+        SQLITE_CALL_NODB(
+            sqlite3_db_config(emptying, SQLITE_DBCONFIG_RESET_DATABASE, 0, (int*)nullptr));
+      }
+    }
   }
 
   KJ_ON_SCOPE_FAILURE(maybeDb = kj::none);

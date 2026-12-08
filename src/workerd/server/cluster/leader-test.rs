@@ -339,6 +339,7 @@ impl Sim {
                 ..Timing::DEFAULT
             },
             key: Vec::new(),
+            cells: None,
         };
         self.clusters
             .push(Cluster::over(self.dst.bucket.clone(), setup));

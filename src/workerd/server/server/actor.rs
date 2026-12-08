@@ -784,6 +784,13 @@ impl ActorNamespaceHandle {
         self.namespace().is_some_and(|ns| ns.cluster().is_some())
     }
 
+    /// Whether the namespace's objects' databases are cladefs SQLite cells
+    /// (`ClusterConfig.cells`), opened on the VFS `cladefs` rather than in its directory.
+    pub(crate) fn cells(&self) -> bool {
+        self.namespace()
+            .is_some_and(|ns| ns.cluster().is_some_and(|node| node.cluster.on_cells()))
+    }
+
     pub(crate) fn check_open(&self) -> Result<()> {
         self.namespace().map_or(Ok(()), |ns| ns.require_lease())
     }
@@ -1127,6 +1134,9 @@ pub struct ActorContainer {
     retirement: RefCell<Option<Shared<RemoteHandle<Result<()>>>>>,
     /// A clustered root's leadership, for as long as the container is in its namespace's map.
     led: RefCell<Option<Led>>,
+    /// In a cluster on cladefs cells, the name the actor's database opens by on the VFS
+    /// `cladefs`, granted as its storage was prepared; empty otherwise.
+    cell: RefCell<String>,
     /// Set as a clustered root is handed off (`hand_off`), and true once it is gone.
     handoff: RefCell<Option<watch::Sender<bool>>>,
     /// How busy a clustered root has been: a draining instance hands off the busiest first.
@@ -1195,6 +1205,7 @@ impl ActorContainer {
             active: Cell::new(false),
             idle: Notify::new(),
             on_broken_task: RefCell::new(None),
+            cell: RefCell::default(),
             shutdown_task: RefCell::new(None),
             retirement: RefCell::new(None),
             led: RefCell::new(None),
@@ -1422,6 +1433,13 @@ impl ActorContainer {
                 ns.remove_container(self);
                 return Err(e);
             }
+            if node.cluster.on_cells() {
+                let unique_key = ns.unique_key().unwrap_or_default();
+                *self.cell.borrow_mut() = node
+                    .cluster
+                    .root_cell(unique_key, &self.root_key)
+                    .map_err(|e| kj::failed!("{e}"))?;
+            }
             // Released meanwhile: its leadership went before the restore opened the object here.
             // Unless another container serves the object now, what the restore opened goes too.
             if self.broken_reason.borrow().is_some() && ns.led_container(&self.key).is_none() {
@@ -1433,9 +1451,18 @@ impl ActorContainer {
             let path = ns.sqlite_path(&self.root_key, self.facet_id()?)?;
             let lane = self.lane_prefix()? + cluster::DB;
             let unique_key = ns.unique_key().unwrap_or_default();
-            node.cluster
-                .open_lane(unique_key, &self.root_key, &path, &lane)
-                .map_err(|e| kj::failed!("{e}"))?;
+            if node.cluster.on_cells() {
+                // On cells: the facet's own cell, taken at the object's epoch, or made.
+                *self.cell.borrow_mut() = node
+                    .cluster
+                    .open_cell_lane(unique_key, &self.root_key, &lane, &path)
+                    .await
+                    .map_err(|e| kj::failed!("{e}"))?;
+            } else {
+                node.cluster
+                    .open_lane(unique_key, &self.root_key, &path, &lane)
+                    .map_err(|e| kj::failed!("{e}"))?;
+            }
         }
         Ok(())
     }
@@ -1459,6 +1486,7 @@ impl ActorContainer {
             root_key: self.root_key.clone(),
             facet_id: self.facet_id()?.into(),
             replicated: ns.cluster().is_some(),
+            cell: self.cell.borrow().clone(),
         };
         let actor = Rc::new(class.new_actor(NewActor {
             id,

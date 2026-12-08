@@ -14,6 +14,9 @@
 //! - `do/<namespace>/<actor>/leader.json`: one per Durable Object, naming its
 //!   leader and a leadership epoch. A claim is a conditional write; taking an
 //!   object over from a leader whose lease expired bumps the epoch.
+//! - `do/<namespace>/<actor>/cells/<lane>`: with `ClusterConfig.cells`, the cladefs SQLite
+//!   cell holding the object's database of lane `lane` (`cells.rs`), written once; the object
+//!   has no log then.
 //! - `do/<namespace>/<actor>/{log,snapshot}/<epoch>/..`: the object's log
 //!   (`log.rs`), a session per epoch. A takeover restores the last opened
 //!   epoch's session and starts the next from a snapshot of it, so a late
@@ -43,6 +46,7 @@ mod alarms;
 mod aws_auth;
 mod bucket;
 mod capture;
+mod cells;
 mod client;
 pub mod cluster;
 pub mod compose;
@@ -78,6 +82,8 @@ pub use bucket::Store;
 pub use bucket::Version;
 pub use bucket::Written;
 pub use bucket::refused;
+pub use cells::Cells;
+pub use cells::CellsSetup;
 pub use cluster::Cluster;
 pub use cluster::Route;
 pub use cluster::Setup;

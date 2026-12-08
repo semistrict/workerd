@@ -31,6 +31,8 @@ use crate::Result;
 use crate::Version;
 use crate::alarms::Adopted;
 use crate::alarms::Index;
+use crate::cells::Cells;
+use crate::cells::CellsSetup;
 use crate::gcs::Gcs;
 use crate::hmac_sha256;
 use crate::http::Repeat;
@@ -70,6 +72,9 @@ pub struct Setup {
     pub timing: Timing,
     /// The cluster secret: MACs every peer call.
     pub key: Vec<u8>,
+    /// Where objects' databases are, if cladefs SQLite cells (`ClusterConfig.cells`): else on the
+    /// local disk, with the log of them in the bucket.
+    pub cells: Option<CellsSetup>,
 }
 
 /// Where a Durable Object runs.
@@ -92,6 +97,8 @@ pub struct Cluster {
     registry: Rc<Registry>,
     leadership: Leadership,
     leaders: Leaders,
+    /// Objects' databases as cladefs SQLite cells, in place of `leaders`' log, if configured.
+    cells: Option<Cells>,
     /// Claims won but not yet taken over, for `restore_actor`.
     claims: RefCell<HashMap<String, Led>>,
     bucket: Bucket,
@@ -134,7 +141,11 @@ impl Cluster {
             fence,
             within,
         )?);
-        Ok(Self::with(bucket, setup, |_| lessee))
+        let cells = match &setup.cells {
+            Some(cells) => Some(Cells::new(bucket.clone(), cells)?),
+            None => None,
+        };
+        Ok(Self::with(bucket, setup, cells, |_| lessee))
     }
 
     /// Over `bucket`, not the one `setup` names, its lease kept by whoever
@@ -142,7 +153,7 @@ impl Cluster {
     #[cfg(test)]
     pub(crate) fn over(bucket: Bucket, setup: Setup) -> Rc<Self> {
         let timing = setup.timing;
-        Self::with(bucket.clone(), setup, |registry| {
+        Self::with(bucket.clone(), setup, None, |registry| {
             Lessee::Here(Keeper::new(bucket, Rc::clone(registry), timing))
         })
     }
@@ -150,6 +161,7 @@ impl Cluster {
     fn with(
         bucket: Bucket,
         setup: Setup,
+        cells: Option<Cells>,
         lessee: impl FnOnce(&Rc<Registry>) -> Lessee,
     ) -> Rc<Self> {
         let registry = Registry::new(
@@ -167,6 +179,7 @@ impl Cluster {
                 ORPHANS_EVERY_MS,
             ),
             leaders: Leaders::new(bucket.clone()),
+            cells,
             leadership: Leadership::new(bucket.clone(), registry.clone()),
             lessee: lessee(&registry),
             bucket,
@@ -223,8 +236,8 @@ impl Cluster {
         // upload completed: recover it at the next epoch.
         if let Claim::Led(led) = &claim
             && led.recover.is_none()
-            && !self.leaders.holds(ns, actor)
-            && self.leaders.dormant(ns, actor) != Some(led.epoch)
+            && !self.holds(ns, actor)
+            && self.dormant(ns, actor) != Some(led.epoch)
         {
             let next = self.leadership.advance(ns, actor, led.epoch).await?;
             // Changed meanwhile, by another claim here: claim what it left.
@@ -236,12 +249,7 @@ impl Cluster {
         // A new object opens here, where losing the race still routes.
         for _ in 0..FRESH_ATTEMPTS {
             let Claim::Led(led) = &claim else { break };
-            if led.recover.is_none_or(|from| from != 0)
-                || self
-                    .leaders
-                    .open_fresh(&self.leadership, ns, actor, led)
-                    .await?
-            {
+            if led.recover.is_none_or(|from| from != 0) || self.open_fresh(ns, actor, led).await? {
                 break;
             }
             claim = self.leadership.acquire_or_route(ns, actor, now_ms).await?;
@@ -277,8 +285,8 @@ impl Cluster {
     /// object here any more, so no write can follow the release; the next
     /// leader's epoch fences anything else. Answers whether it was released.
     pub async fn hand_off_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        self.leaders.retire(ns, actor);
-        self.leaders.evict(ns, actor, epoch).await;
+        self.close_actor(ns, actor);
+        self.evict_actor(ns, actor, epoch).await;
         self.release_actor(ns, actor, epoch).await
     }
 
@@ -287,12 +295,15 @@ impl Cluster {
     /// next leader reads the files a compaction deletes. The caller bounds
     /// the wait.
     pub async fn release_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
-        while self.leaders.busy(ns, actor) {
+        while self.busy(ns, actor) {
             tokio::time::sleep(BUSY_POLL).await;
         }
         let released = self.leadership.release(ns, actor, epoch).await?;
         if released {
-            self.leaders.forget(ns, actor);
+            match &self.cells {
+                Some(cells) => cells.forget(ns, actor).await,
+                None => self.leaders.forget(ns, actor),
+            }
             tracing::info!("cluster: {ns}/{actor} epoch {epoch} handed off");
         }
         Ok(released)
@@ -317,19 +328,101 @@ impl Cluster {
         let led = claim.filter(|led| led.epoch == epoch).ok_or_else(|| {
             crate::Error::Replica(format!("{ns}/{actor}: no claim at epoch {epoch}"))
         })?;
-        self.leaders
-            .take_over(&self.leadership, ns, actor, &led, layout)
-            .await
+        match &self.cells {
+            Some(cells) => {
+                let root = layout.place(crate::DB)?;
+                let file = root
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .unwrap_or_default();
+                cells
+                    .take_over(&self.leadership, ns, actor, &led, file)
+                    .await
+            }
+            None => {
+                self.leaders
+                    .take_over(&self.leadership, ns, actor, &led, layout)
+                    .await
+            }
+        }
     }
 
     /// Make an object's captured commits durable in the bucket.
     pub async fn sync_actor(&self, ns: &str, actor: &str) -> Result<()> {
-        self.leaders.commit(&self.leadership, ns, actor).await
+        match &self.cells {
+            // SQLite's commit returned once the daemon had it, in the host's WAL with `wal`.
+            Some(_) => Ok(()),
+            None => self.leaders.commit(&self.leadership, ns, actor).await,
+        }
     }
 
     /// Stop capturing an object that left this node.
     pub fn close_actor(&self, ns: &str, actor: &str) {
-        self.leaders.retire(ns, actor);
+        match &self.cells {
+            Some(cells) => cells.retire(ns, actor),
+            None => self.leaders.retire(ns, actor),
+        }
+    }
+
+    /// Whether objects' databases are cladefs SQLite cells (`ClusterConfig.cells`).
+    pub fn on_cells(&self) -> bool {
+        self.cells.is_some()
+    }
+
+    fn cells(&self) -> Result<&Cells> {
+        self.cells
+            .as_ref()
+            .ok_or_else(|| Error::Config("the cluster keeps no cells".into()))
+    }
+
+    /// The name an object's root database opens by on the VFS `cladefs`, once taken over here.
+    pub fn root_cell(&self, ns: &str, actor: &str) -> Result<String> {
+        self.cells()?.root_name(ns, actor)
+    }
+
+    /// The name lane `lane` of an object taken over here opens by on the VFS `cladefs`, its cell
+    /// made, taken and granted as needed: a facet's, as it starts. `file` is the path workerd says
+    /// the lane's database is at (`database_reset`).
+    pub async fn open_cell_lane(
+        &self,
+        ns: &str,
+        actor: &str,
+        lane: &str,
+        file: &str,
+    ) -> Result<String> {
+        self.cells()?.open_lane(ns, actor, lane, file).await
+    }
+
+    fn holds(&self, ns: &str, actor: &str) -> bool {
+        match &self.cells {
+            Some(cells) => cells.holds(ns, actor),
+            None => self.leaders.holds(ns, actor),
+        }
+    }
+
+    fn busy(&self, ns: &str, actor: &str) -> bool {
+        match &self.cells {
+            Some(cells) => cells.busy(ns, actor),
+            None => self.leaders.busy(ns, actor),
+        }
+    }
+
+    fn dormant(&self, ns: &str, actor: &str) -> Option<u64> {
+        match &self.cells {
+            Some(cells) => cells.dormant(ns, actor),
+            None => self.leaders.dormant(ns, actor),
+        }
+    }
+
+    async fn open_fresh(&self, ns: &str, actor: &str, led: &Led) -> Result<bool> {
+        match &self.cells {
+            Some(cells) => cells.open_fresh(&self.leadership, ns, actor, led).await,
+            None => {
+                self.leaders
+                    .open_fresh(&self.leadership, ns, actor, led)
+                    .await
+            }
+        }
     }
 
     /// Capture the database at `path` of an object's facet, lane
@@ -341,7 +434,10 @@ impl Cluster {
     /// An object's facet with lane prefix `prefix` and its
     /// descendants were deleted.
     pub fn delete_lanes(&self, ns: &str, actor: &str, prefix: &str) -> Result<()> {
-        self.leaders.delete_lanes(ns, actor, prefix)
+        match &self.cells {
+            Some(cells) => cells.delete_lanes(ns, actor, prefix),
+            None => self.leaders.delete_lanes(ns, actor, prefix),
+        }
     }
 
     /// An object's facet with lane prefix `dst` and its descendants
@@ -354,14 +450,28 @@ impl Cluster {
         dst: &str,
         layout: &dyn Layout,
     ) -> Result<()> {
-        self.leaders.clone_lanes(ns, actor, src, dst, layout)
+        match &self.cells {
+            Some(cells) => cells.clone_lanes(ns, actor, src, dst),
+            None => self.leaders.clone_lanes(ns, actor, src, dst, layout),
+        }
     }
 
     /// One of namespace `ns`'s databases was deleted, before anything
     /// writes a new one.
     pub fn database_reset(&self, ns: &str, file: &str) {
-        let (actor, file) = object_file(file);
-        self.leaders.database_reset(ns, actor, file);
+        let (actor, name) = object_file(file);
+        match &self.cells {
+            // Its facets' cells go with it; a failure leaves them, and their records, for a reset
+            // or a deletion of the facet to try again.
+            Some(cells) => {
+                if let Err(e) = cells.database_reset(ns, actor, file) {
+                    tracing::warn!(
+                        "cluster: {ns}/{actor}: deleting a reset database's facets: {e}"
+                    );
+                }
+            }
+            None => self.leaders.database_reset(ns, actor, name),
+        }
     }
 
     /// A write SQLite made to a WAL file in namespace `ns`'s storage.
@@ -374,12 +484,18 @@ impl Cluster {
 
     /// Compact the logs of objects led here in the bucket.
     pub async fn tier(&self) {
-        self.leaders.tier().await;
+        // Cells have no log to compact: the daemon keeps them.
+        if self.cells.is_none() {
+            self.leaders.tier().await;
+        }
     }
 
     /// Keep an object workerd evicted, uploading what the bucket lacks.
     pub async fn evict_actor(&self, ns: &str, actor: &str, epoch: u64) {
-        self.leaders.evict(ns, actor, epoch).await;
+        match &self.cells {
+            Some(cells) => cells.evict(ns, actor, epoch).await,
+            None => self.leaders.evict(ns, actor, epoch).await,
+        }
     }
 
     /// Index an object's alarm, `None` once cleared, so that peers

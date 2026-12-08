@@ -12,6 +12,8 @@
 #include <workerd/server/workerd-api.h>
 #include <workerd/util/wal-reporting-directory.h>
 
+#include <sqlite3.h>
+
 namespace workerd::server {
 
 // =======================================================================================
@@ -139,8 +141,11 @@ ActorStorage::Impl::Impl(const WorkerFactory& factory,
                        .orDefault([&]() {
                          return kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
                        })),
-      sqliteDirectory(actors->replicated() ? newClusterDirectory(vfsDirectory->clone(), *actors)
-                                           : vfsDirectory->clone()),
+      // A cluster's log captures its databases' WALs as they are written; on cladefs cells the
+      // databases are cells, not files here, and the daemon keeps them.
+      sqliteDirectory(actors->replicated() && !actors->cells()
+              ? newClusterDirectory(vfsDirectory->clone(), *actors)
+              : vfsDirectory->clone()),
       vfs(*sqliteDirectory, {.sync = factory.getImpl().options->syncStorage}),
       uniqueKey(kj::mv(uniqueKey)),
       alarmScheduler(kj::heap<AlarmScheduler>(kj::systemPreciseCalendarClock(),
@@ -230,6 +235,24 @@ ActorStorage::ActorStorage(kj::Own<Impl> impl): impl(kj::mv(impl)) {}
 ActorStorage::~ActorStorage() noexcept(false) = default;
 ActorStorage::Impl& ActorStorage::getImpl() const {
   return *impl;
+}
+
+void sqlite_load_extension(::rust::Str path) {
+  // On a database of its own, which goes once the extension is loaded: an extension that
+  // registers a VFS stays loaded (SQLITE_OK_LOAD_PERMANENTLY), and the VFS with it. Only this
+  // connection may load extensions; SQL never can.
+  sqlite3* db = nullptr;
+  KJ_DEFER(sqlite3_close_v2(db));
+  KJ_REQUIRE(sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK,
+      "opening a database to load a SQLite extension on");
+  KJ_REQUIRE(sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 1, (int*)nullptr) ==
+          SQLITE_OK,
+      "enabling SQLite extensions");
+  auto file = kj::str(path);
+  char* error = nullptr;
+  KJ_DEFER(sqlite3_free(error));
+  KJ_REQUIRE(sqlite3_load_extension(db, file.cStr(), nullptr, &error) == SQLITE_OK,
+      "loading a SQLite extension", file, error == nullptr ? "" : error);
 }
 
 kj::Own<ActorStorage> factory_new_actor_storage(const WorkerFactory& factory,
@@ -441,16 +464,24 @@ class FacetAlarmHooks final: public ActorSqlite::Hooks {
   }
 };
 
-// The actor's storage: SQLite in the namespace's directory, or an in-memory cache over empty
-// storage when the namespace has no directory. None for an ephemeral actor.
+// The VFS cladefs's SQLite extension registers (`ClusterConfig.cells`), whose databases are SQLite
+// cells of the host's daemon, each opened by the name a grant gave for it.
+constexpr kj::StringPtr CELLS_VFS = "cladefs"_kj;
+
+// The actor's storage: SQLite in the namespace's directory, or in a cladefs SQLite cell in a
+// cluster on cells, or an in-memory cache over empty storage when the namespace has no directory.
+// None for an ephemeral actor.
 Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl> storage,
     const ActorStorageSpec& spec,
     kj::String rootKey,
     kj::Maybe<kj::String> actorName,
     kj::Maybe<::rust::Box<Committer>> committer) {
+  kj::Maybe<kj::String> cell;
+  if (!spec.cell.empty()) cell = kj::str(spec.cell);
   return [storage = kj::mv(storage), durable = spec.durable, facetId = spec.facet_id,
              rootKey = kj::mv(rootKey), actorName = kj::mv(actorName),
-             committer = kj::mv(committer)](const ActorCache::SharedLru& sharedLru,
+             committer = kj::mv(committer), cell = kj::mv(cell)](
+             const ActorCache::SharedLru& sharedLru,
              OutputGate& outputGate, ActorCache::Hooks& hooks,
              SqliteObserver& sqliteObserver) mutable -> kj::Maybe<kj::Own<ActorCacheInterface>> {
     if (!durable) return kj::none;
@@ -471,18 +502,31 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
       sqliteHooks = kj::heap<FacetAlarmHooks>();
     }
 
-    auto db = kj::heap<SqliteDatabase>(storage->vfs, storage->getSqlitePath(rootKey, selfId),
-        kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-    // The database runs in WAL mode, also after `reset()` (which `deleteAll()` uses, and which
-    // also deletes the child facets' storage; that is not transactional with the reset, as it is
-    // in production).
-    db->run("PRAGMA journal_mode=WAL;");
-    db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
-                       SqliteDatabase& db) mutable {
-      storage->actors->database_reset(toRust(storage->getSqlitePath(rootKey, selfId).toString()));
-      db.run("PRAGMA journal_mode=WAL;");
-      storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
-    });
+    kj::Own<SqliteDatabase> db;
+    KJ_IF_SOME(name, cell) {
+      // A cell: its VFS keeps the rollback journal, as a commit of the cell is whole, and refuses
+      // WAL mode. Its facets' cells are the cluster's to delete with it (`database_reset`).
+      db = kj::heap<SqliteDatabase>(CELLS_VFS, name, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
+                         SqliteDatabase&) mutable {
+        storage->actors->database_reset(
+            toRust(storage->getSqlitePath(rootKey, selfId).toString()));
+      });
+    } else {
+      db = kj::heap<SqliteDatabase>(storage->vfs, storage->getSqlitePath(rootKey, selfId),
+          kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      // The database runs in WAL mode, also after `reset()` (which `deleteAll()` uses, and which
+      // also deletes the child facets' storage; that is not transactional with the reset, as it
+      // is in production).
+      db->run("PRAGMA journal_mode=WAL;");
+      db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
+                         SqliteDatabase& db) mutable {
+        storage->actors->database_reset(
+            toRust(storage->getSqlitePath(rootKey, selfId).toString()));
+        db.run("PRAGMA journal_mode=WAL;");
+        storage->deleteDescendantStorage(*KJ_ASSERT_NONNULL(storage->directory), rootKey, selfId);
+      });
+    }
     kj::Function<kj::Promise<void>(SpanParent)> commit = [](SpanParent) -> kj::Promise<void> {
       return kj::READY_NOW;
     };

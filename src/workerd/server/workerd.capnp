@@ -388,6 +388,47 @@ struct ClusterConfig {
   # `stopTimeoutMs` is not divided. A divisor of 0, or one that rounds a time down to 0 (above
   # 1000), fails the config. Bucket requests that stall past the shortened bounds fence the
   # instance, so leave this at 1 outside tests.
+
+  cells @8 :ClusterCells;
+  # Keeps each Durable Object's databases, its root's and each facet's, in a SQLite cell of the
+  # host's cladefs daemon (cladefsd), a cell each, instead of on `localDisk` with the cluster's log
+  # of them in the bucket. The cell holds what an object committed: a commit is acknowledged once
+  # the daemon has it (in the host's WAL with `wal`), and the daemon uploads it to its own bucket
+  # behind; a takeover takes the object's cells onto the new leader's host at its leadership
+  # epoch, which fences the old leader's writes. Linux only. Every instance of the cluster sets it
+  # alike, each naming its own host's daemon.
+}
+
+struct ClusterCells {
+  # cladefs SQLite cells for a cluster's Durable Objects (`ClusterConfig.cells`).
+
+  extension @0 :Text;
+  # The path of cladefs's SQLite extension, `libsqlite_cladefs_ext.so`, the build of the host's
+  # cladefsd: workerd loads it into its SQLite, registering the VFS `cladefs`, and controls cells
+  # through its C functions.
+
+  vmSocket @1 :Text;
+  # The daemon's VM socket of the cells' tenant, which databases open cells over.
+
+  controlSocket @2 :Text;
+  # The daemon's control socket, which makes, takes, forks and deletes cells.
+
+  tenant @3 :UInt64 = 0;
+  # The cells' tenant.
+
+  capacity @4 :UInt64 = 1073741824;
+  # The most bytes a cell holds: an object's database, or a facet's.
+
+  wal @5 :Bool = true;
+  # Whether a commit waits for the host's WAL (the daemon's `[wal].dir`), surviving the host's
+  # crash, rather than the daemon's memory alone.
+
+  takeOverLostWal @6 :Bool = false;
+  # With `wal`, an object whose last leader's host died holds its newest commits in that host's
+  # WAL alone until the daemon uploads them. By default, a takeover of such an object fails, and
+  # the object serves no requests until that host's WAL is back: no acknowledged commit is lost.
+  # Set, a takeover drops them and serves from what the daemon's bucket holds, losing the commits
+  # only that WAL held, about the daemon's last upload interval of them.
 }
 
 struct TracingOptions {

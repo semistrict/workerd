@@ -394,6 +394,45 @@ fn is_public(ip: std::net::IpAddr) -> bool {
 }
 
 /// A new instance's id (`NodeRecord::node`): 16 random bytes in lowercase hex.
+/// The cells `conf` keeps objects' databases in, if any (`ClusterConfig.cells`), cladefs's SQLite
+/// extension loaded into workerd's SQLite for them, its VFS registered.
+fn cells_setup(
+    conf: cluster_config::Reader<'_>,
+    factory: &Rc<Factory>,
+) -> Result<Option<cluster::CellsSetup>> {
+    if !conf.has_cells() {
+        return Ok(None);
+    }
+    let cells = conf.get_cells().map_err(|e| capnp(&e))?;
+    let path =
+        |field: capnp::Result<capnp::text::Reader<'_>>, name: &str| -> Result<std::path::PathBuf> {
+            let value = text(field)?;
+            if value.is_empty() {
+                return Err(kj::failed!("cluster: cells.{name} is required"));
+            }
+            Ok(value.into())
+        };
+    let setup = cluster::CellsSetup {
+        extension: path(cells.get_extension(), "extension")?,
+        vm_socket: path(cells.get_vm_socket(), "vmSocket")?,
+        control_socket: path(cells.get_control_socket(), "controlSocket")?,
+        tenant: cells.get_tenant(),
+        capacity: cells.get_capacity(),
+        wal: cells.get_wal(),
+        take_over_lost_wal: cells.get_take_over_lost_wal(),
+        spawn: {
+            let factory = Rc::clone(factory);
+            Rc::new(move |task| factory.spawn_detached(task))
+        },
+    };
+    let extension = setup
+        .extension
+        .to_str()
+        .ok_or_else(|| kj::failed!("cluster: cells.extension is no UTF-8"))?;
+    ffi::sqlite_load_extension(extension)?;
+    Ok(Some(setup))
+}
+
 fn new_node_id() -> String {
     cluster::hex(&rand::random::<[u8; 16]>())
 }
@@ -514,6 +553,7 @@ impl ClusterNode {
             address: address.clone(),
             timing,
             key: text(conf.get_key())?.into_bytes(),
+            cells: cells_setup(conf, &factory)?,
         };
         // Called on the lease thread, whatever the loop thread is doing. Peers may take this
         // instance's objects over once its lease lapses, so it stops serving first: at once,
