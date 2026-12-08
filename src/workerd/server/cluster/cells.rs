@@ -42,6 +42,7 @@ use crate::Guard;
 use crate::Leadership;
 use crate::Result;
 use crate::cladefs::Extension;
+use crate::cladefs::failed;
 use crate::leader::blocking;
 use crate::leadership::Led;
 use crate::log::DB;
@@ -67,6 +68,39 @@ pub struct CellsSetup {
     pub take_over_lost_wal: bool,
     /// Where the records of facets made and deleted from workerd's synchronous paths are written.
     pub spawn: Spawn,
+}
+
+/// How long a takeover waits for the last leader's host to let a cell go: a cell whose commits wait
+/// for the host's WAL names that WAL in its head until its host closes it, after its last
+/// connection, and another host's take is refused meanwhile (`EBUSY`).
+const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Takes `cell` onto this host at `epoch`, waiting out its last host's release of it; past
+/// [`RELEASE_WAIT`], that host's WAL is taken for lost, its commits only it held dropped, if the
+/// cluster allows (`takeOverLostWal`). Blocks: on the blocking pool.
+fn take_cell(extension: &Extension, cell: &str, epoch: Epoch) -> Result<()> {
+    let what = || format!("taking cell {cell} at {epoch}");
+    let deadline = std::time::Instant::now() + RELEASE_WAIT;
+    let mut pause = std::time::Duration::from_millis(20);
+    loop {
+        match extension.take(cell, epoch, false) {
+            Ok(()) => return Ok(()),
+            Err(libc::EBUSY) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(500));
+            }
+            Err(libc::EBUSY) if extension.take_over_lost_wal => {
+                tracing::warn!(
+                    "cluster: cell {cell}: its last host held it past {RELEASE_WAIT:?}: \
+                     dropping the commits only its WAL holds (takeOverLostWal)"
+                );
+                return extension
+                    .take(cell, epoch, true)
+                    .map_err(|errno| failed(&what(), errno));
+            }
+            Err(errno) => return Err(failed(&what(), errno)),
+        }
+    }
 }
 
 /// Runs `f`, a blocking call of the extension, on a thread of its own while the caller waits: for
@@ -206,7 +240,7 @@ impl Cells {
             String::from_utf8(body).map_err(|_| Error::Replica(format!("{key}: no cell")))?;
         let extension = self.extension.clone();
         let taking = theirs.clone();
-        blocking(move || extension.take(&taking, epoch)).await?;
+        blocking(move || take_cell(&extension, &taking, epoch)).await?;
         Ok(theirs)
     }
 
@@ -253,7 +287,7 @@ impl Cells {
                 if !current {
                     extension.drop_copy(&taking)?;
                 }
-                extension.take(&taking, epoch)
+                take_cell(&extension, &taking, epoch)
             })
             .await?;
             lanes.insert(
