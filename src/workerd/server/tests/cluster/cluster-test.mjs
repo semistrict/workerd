@@ -790,6 +790,10 @@ class CellsHost {
         '[kms]',
         `url = "local://${join(root, 'cells-kms')}"`,
         'allow_local = true',
+        // A fixed memory budget, as a test host's: the governor, which sizes one, needs the
+        // host's cgroup v2 and capabilities a test's sandbox has none of.
+        '[memory]',
+        'bytes = "256MiB"',
         '[wal]',
         `dir = "${join(dir, 'wal')}"`,
         '[[disks]]',
