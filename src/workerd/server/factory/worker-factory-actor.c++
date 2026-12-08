@@ -505,6 +505,11 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     kj::Own<SqliteDatabase> db;
     // Unregisters a cell's database from `openCells` as it goes, unless a newer one replaced it.
     struct Registered {
+      Registered(kj::Own<ActorStorage::Impl> storage, kj::String path, SqliteDatabase* db)
+          : storage(kj::mv(storage)),
+            path(kj::mv(path)),
+            db(db) {}
+      KJ_DISALLOW_COPY_AND_MOVE(Registered);
       kj::Own<ActorStorage::Impl> storage;
       kj::String path;
       SqliteDatabase* db;
@@ -528,8 +533,7 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
       storage->openCells.upsert(kj::str(path), db.get(), [](auto& slot, auto&& value) {
         slot = value;
       });
-      registered = kj::heap<Registered>(Registered{
-        .storage = kj::addRef(*storage), .path = kj::mv(path), .db = db.get()});
+      registered = kj::heap<Registered>(kj::addRef(*storage), kj::mv(path), db.get());
       db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
                          SqliteDatabase&) mutable {
         storage->actors->database_reset(
