@@ -141,6 +141,18 @@ class SqliteDatabase {
       SqliteObserver& sqliteObserver = SqliteObserver::DEFAULT,
       kj::Maybe<const ActorAccountLimits&> actorAccountLimits = kj::none);
 
+  // Opens the database `name` on the SQLite VFS registered as `vfsName`, one this object neither
+  // owns nor wraps, such as a loadable extension's (cladefs's SQLite cells, whose names its grants
+  // give). `reset()` empties such a database in place (SQLITE_DBCONFIG_RESET_DATABASE), as its VFS
+  // may have no file to remove.
+  SqliteDatabase(kj::StringPtr vfsName,
+      kj::StringPtr name,
+      kj::WriteMode mode,
+      size_t sqliteMaxMemoryBytes = kj::maxValue,
+      size_t sqliteMaxMemoryPerProcessBytes = kj::maxValue,
+      SqliteObserver& sqliteObserver = SqliteObserver::DEFAULT,
+      kj::Maybe<const ActorAccountLimits&> actorAccountLimits = kj::none);
+
   // Returns the current value of the per-actor SQLite memory byte counter for metrics reporting.
   size_t getSqliteMemoryBytes() const {
     return sqliteMemoryBytes;
@@ -416,7 +428,9 @@ class SqliteDatabase {
   SqliteQueryId generateQueryId();
 
  private:
-  const Vfs& vfs;
+  // The VFS the database opens on: a `Vfs` of this library's, over a directory, or one registered
+  // by name elsewhere.
+  kj::OneOf<const Vfs*, kj::String> vfs;
   kj::Path path;
   bool readOnly;
   SqliteObserver& sqliteObserver;
