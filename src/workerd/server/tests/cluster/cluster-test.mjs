@@ -117,6 +117,8 @@ assert(
 // Bazel shards those (`shard_count`), each shard about the same cost
 // (`COSTS`). The end of this file runs the shard's tests (`runShard`).
 const picked = new RegExp(env.CLUSTER_TESTS ?? '');
+// `bazel test --test_filter=RE` narrows them further.
+const only = new RegExp(env.TESTBRIDGE_TEST_ONLY ?? '');
 const SHARDS = Number(env.TEST_TOTAL_SHARDS ?? 1);
 const SHARD = Number(env.TEST_SHARD_INDEX ?? 0);
 if (env.TEST_SHARD_STATUS_FILE !== undefined) {
@@ -126,7 +128,7 @@ const declared = new Set();
 const registered = [];
 function test(name, ...rest) {
   declared.add(name);
-  if (picked.test(name)) registered.push({ name, rest });
+  if (picked.test(name) && only.test(name)) registered.push({ name, rest });
 }
 
 // About how many seconds each test that takes 3 s or more takes on a busy
@@ -730,6 +732,105 @@ class FakeS3 {
 // extra environment variables `nodeEnv(i, root, bucket)`, where `root` is the
 // test's temporary directory, and runs the binary that `nodeBinary(i, root)`
 // names (`compiled` when `workerd compile` built it).
+// Cells (`ClusterConfig.cells`): with CLUSTER_CELLS_CLADEFSD and CLUSTER_CELLS_EXTENSION, the
+// paths of a cladefs daemon and of its build's SQLite extension (cladefs's `bazel run
+// //tools/workerd:test`), every cluster of `withCluster` keeps its objects' databases in SQLite
+// cells: each node beside a cladefsd of its own, its host, with a WAL of its own, the hosts sharing
+// one bucket (a directory) and one KMS (a directory of fake keys). The nodes take their host's
+// sockets and the extension from the environment (WORKERD_CLUSTER_CELLS_*), their config being one.
+const CELLS =
+  env.CLUSTER_CELLS_CLADEFSD !== undefined &&
+  env.CLUSTER_CELLS_EXTENSION !== undefined;
+
+class CellsHost {
+  #child = null;
+  #exited = null;
+  #dir;
+
+  constructor(dir) {
+    this.#dir = dir;
+  }
+
+  get vmSocket() {
+    return join(this.#dir, 'vm.sock');
+  }
+
+  get controlSocket() {
+    return join(this.#dir, 'control.sock');
+  }
+
+  // The environment a node beside this host joins its cells with.
+  get env() {
+    return {
+      WORKERD_CLUSTER_CELLS_EXTENSION: env.CLUSTER_CELLS_EXTENSION,
+      WORKERD_CLUSTER_CELLS_VM_SOCKET: this.vmSocket,
+      WORKERD_CLUSTER_CELLS_CONTROL_SOCKET: this.controlSocket,
+    };
+  }
+
+  // Starts host `i` of the cluster in `root`, once its control socket answers.
+  static async start(root, i) {
+    // A socket's path is short (SUN_LEN): a directory of the system's own.
+    const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
+    const host = new CellsHost(dir);
+    for (const sub of ['disk0', 'wal']) await mkdir(join(dir, sub));
+    for (const shared of ['cells-bucket', 'cells-kms']) {
+      await mkdir(join(root, shared), { recursive: true });
+    }
+    const config = join(dir, 'cladefs.toml');
+    await writeFile(
+      config,
+      [
+        '[daemon]',
+        `vm_socket = "${host.vmSocket}"`,
+        `control_socket = "${host.controlSocket}"`,
+        'token = 1',
+        '[bucket]',
+        `url = "file://${join(root, 'cells-bucket')}/"`,
+        '[kms]',
+        `url = "local://${join(root, 'cells-kms')}"`,
+        'allow_local = true',
+        '[wal]',
+        `dir = "${join(dir, 'wal')}"`,
+        '[[disks]]',
+        'id = "disk0"',
+        `path = "${join(dir, 'disk0')}"`,
+        '',
+      ].join('\n')
+    );
+    const child = spawn(env.CLUSTER_CELLS_CLADEFSD, ['--config', config], {
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
+    host.#child = child;
+    host.#exited = new Promise((resolve) => child.once('exit', resolve));
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      if (child.exitCode !== null) {
+        throw new Error(`cladefsd of host ${i} exited (${child.exitCode})`);
+      }
+      const answered = await new Promise((resolve) => {
+        const socket = connect(host.controlSocket);
+        socket.once('connect', () => (socket.destroy(), resolve(true)));
+        socket.once('error', () => resolve(false));
+      });
+      if (answered) return host;
+      if (Date.now() > deadline) {
+        child.kill('SIGKILL');
+        throw new Error(`cladefsd of host ${i} did not listen within 30 s`);
+      }
+      await sleep(50);
+    }
+  }
+
+  async stop() {
+    if (this.#child === null) return;
+    this.#child.kill('SIGKILL');
+    await this.#exited;
+    this.#child = null;
+    await rm(this.#dir, { recursive: true, force: true });
+  }
+}
+
 async function withCluster(
   numNodes,
   fn,
@@ -749,9 +850,13 @@ async function withCluster(
   const root = await mkdtemp(join(tmpdir(), 'workerd-cluster-'));
   const bucket = await FakeS3.fresh(dialect);
   const nodes = [];
+  const hosts = [];
   const nodeKeys = new Map();
   try {
     await before(bucket);
+    for (let i = 0; CELLS && i < numNodes; i++) {
+      hosts.push(await CellsHost.start(root, i));
+    }
     for (let i = 0; i < numNodes; i++) {
       const localPath = join(root, `node${i}`);
       await mkdir(localPath);
@@ -765,7 +870,7 @@ async function withCluster(
           s3Port: bucket.port,
           nodeId: `node${i}`,
           extraArgs: await extraArgs(i),
-          env: await nodeEnv(i, root, bucket),
+          env: { ...(await nodeEnv(i, root, bucket)), ...(hosts[i]?.env ?? {}) },
         })
       );
     }
@@ -802,6 +907,7 @@ async function withCluster(
         node.stop({ signal: 'SIGKILL', timeoutMs: 5000 }).catch(() => {})
       )
     );
+    await Promise.all(hosts.map((host) => host.stop()));
     await rm(root, { recursive: true, force: true });
   }
 }
