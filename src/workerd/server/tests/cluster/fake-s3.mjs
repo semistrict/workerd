@@ -231,6 +231,10 @@ export class FakeS3Server {
     const slash = path.indexOf('/');
     const key = slash < 0 ? '' : path.slice(slash + 1);
     const generation = this.#generation;
+    // FAKE_S3_LOG: each request, for a test being debugged.
+    if (process.env.FAKE_S3_LOG) {
+      process.stderr.write(`[s3] ${req.method} ${key}${url.search}\n`);
+    }
     // The body, read before the faults only for those that match on it.
     let body = null;
     const read = async () => {
