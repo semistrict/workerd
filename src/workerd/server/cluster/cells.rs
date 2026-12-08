@@ -648,7 +648,9 @@ impl Cells {
     pub fn retire(&self, ns: &str, actor: &str) {
         let key = object_key(ns, actor);
         self.opened.borrow_mut().remove(&key);
-        if let Some(object) = self.objects.borrow_mut().remove(&key) {
+        let object = self.objects.borrow_mut().remove(&key);
+        tracing::info!("cluster: {key} closed here (open: {})", object.is_some());
+        if let Some(object) = object {
             self.retiring.borrow_mut().insert(key, object);
         }
     }
@@ -676,6 +678,7 @@ impl Cells {
             // Resumed here meanwhile.
             return;
         };
+        tracing::info!("cluster: {key} evicted at epoch {epoch}: {synced:?}");
         match synced {
             // Dormant, its cells still held, as the log store keeps a dormant object's file: the
             // next request here opens it at once. Bounded: the oldest dormant object lets go.
@@ -740,8 +743,10 @@ impl Cells {
     pub async fn forget(&self, ns: &str, actor: &str) {
         let key = object_key(ns, actor);
         let Some(object) = self.dormant.borrow_mut().remove(&key) else {
+            tracing::info!("cluster: {key} handed off, not dormant here");
             return;
         };
+        tracing::info!("cluster: {key} handed off: letting its cells go");
         let extension = self.extension.clone();
         let dropped = blocking(move || {
             for lane in object.lanes.values() {
