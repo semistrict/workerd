@@ -663,32 +663,41 @@ impl Cells {
     /// copies remembered as current.
     pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) {
         let key = object_key(ns, actor);
-        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here, its
-        // cells current, held again by the names it keeps (`take_over`).
+        // Seen as closed here (`dormant`) while it syncs, still held: a request meanwhile resumes
+        // it here, its cells current and open, and the eviction lets it be.
         let Some(object) = self.retiring.borrow().get(&key).cloned() else {
             return;
         };
         let extension = self.extension.clone();
-        let lanes = object.lanes.clone();
+        let cells: Vec<String> = object.lanes.values().map(|l| l.cell.clone()).collect();
         let synced = blocking(move || {
-            // Let go, so that the daemon lets the cells go once workerd's databases close; their
-            // names kept, which open them again here if it resumes.
-            for Lane { cell, name, .. } in lanes.values() {
-                if let Some(name) = name {
-                    extension.release(name);
-                }
+            for cell in &cells {
                 extension.sync(cell)?;
             }
             Ok(())
         })
         .await;
-        let mut retiring = self.retiring.borrow_mut();
-        // Taken over here meanwhile: nothing more to keep.
-        let Some(object) = retiring.remove(&key) else {
+        let Some(object) = self.retiring.borrow_mut().remove(&key) else {
+            // Resumed here meanwhile, its holds with it.
             return;
         };
-        drop(retiring);
-        match synced {
+        // Let go, so that the daemon lets the cells go once workerd's databases close; their names
+        // kept, which open them again here if it resumes.
+        let extension = self.extension.clone();
+        let names: Vec<String> = object
+            .lanes
+            .values()
+            .filter(|l| l.held)
+            .filter_map(|l| l.name.clone())
+            .collect();
+        let released = blocking(move || {
+            for name in &names {
+                extension.release(name);
+            }
+            Ok(())
+        })
+        .await;
+        match synced.and(released) {
             Ok(()) if object.epoch == epoch => {
                 let lanes = object.lanes.into_iter().map(|(lane, l)| {
                     let kept = Lane {
