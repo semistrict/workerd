@@ -503,10 +503,33 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
     }
 
     kj::Own<SqliteDatabase> db;
+    // Unregisters a cell's database from `openCells` as it goes, unless a newer one replaced it.
+    struct Registered {
+      kj::Own<ActorStorage::Impl> storage;
+      kj::String path;
+      SqliteDatabase* db;
+      ~Registered() noexcept(false) {
+        KJ_IF_SOME(open, storage->openCells.find(path)) {
+          if (open == db) storage->openCells.erase(path);
+        }
+      }
+    };
+    kj::Maybe<kj::Own<Registered>> registered;
     KJ_IF_SOME(name, cell) {
       // A cell: its VFS keeps the rollback journal, as a commit of the cell is whole, and refuses
       // WAL mode. Its facets' cells are the cluster's to delete with it (`database_reset`).
+      auto path = storage->getSqlitePath(rootKey, selfId).toString();
+      KJ_IF_SOME(earlier, storage->openCells.find(path)) {
+        // An instance gone: its connection would block this one's writes. Its actor, broken or
+        // shut down, fails its storage calls from now on.
+        earlier->close();
+      }
       db = kj::heap<SqliteDatabase>(CELLS_VFS, name, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      storage->openCells.upsert(kj::str(path), db.get(), [](auto& slot, auto&& value) {
+        slot = value;
+      });
+      registered = kj::heap<Registered>(Registered{
+        .storage = kj::addRef(*storage), .path = kj::mv(path), .db = db.get()});
       db->afterReset([storage = kj::addRef(*storage), rootKey = kj::str(rootKey), selfId](
                          SqliteDatabase&) mutable {
         storage->actors->database_reset(
@@ -545,7 +568,7 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
         }
       }
     }
-    return sqlite.attach(kj::mv(sqliteHooks));
+    return sqlite.attach(kj::mv(sqliteHooks), kj::mv(registered));
   };
 }
 
