@@ -56,6 +56,7 @@ mod azure_uploads;
 mod bucket;
 mod capture;
 mod cells;
+mod cladefs;
 mod client;
 pub mod cluster;
 pub mod compose;
