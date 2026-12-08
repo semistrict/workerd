@@ -427,8 +427,15 @@ struct ClusterCells {
   # With `wal`, an object whose last leader's host died holds its newest commits in that host's
   # WAL alone until the daemon uploads them. By default, a takeover of such an object fails, and
   # the object serves no requests until that host's WAL is back: no acknowledged commit is lost.
-  # Set, a takeover drops them and serves from what the daemon's bucket holds, losing the commits
-  # only that WAL held, about the daemon's last upload interval of them.
+  # Set, a takeover that waited `takeOverWaitMs` for the host to let the object's cells go drops
+  # them and serves from what the daemon's bucket holds, losing the commits only that WAL held. A
+  # host alive but slower than that to upload them loses them too: set the wait past the longest
+  # backlog a host may hold.
+
+  takeOverWaitMs @7 :UInt32 = 60000;
+  # How long a takeover waits for the object's last host to let its cells go (a cell on the host's
+  # WAL is let go once its commits are uploaded) before it fails, or with `takeOverLostWal` drops
+  # them.
 }
 
 struct TracingOptions {

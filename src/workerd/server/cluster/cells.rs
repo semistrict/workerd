@@ -16,8 +16,11 @@
 //!   placement token, which fences the old leader's writes; then opens the epoch.
 //! - A handoff syncs each cell to the daemon's bucket before the leadership is released; the next
 //!   leader takes the cells at the next epoch.
-//! - A copy of a cell kept on a host that was not the cell's last writer is behind: it is dropped
-//!   before the host takes the cell back.
+//! - A copy of a cell a host kept while another wrote it needs no dropping: a cell opens as the
+//!   bucket holds it, the host's own commits after; one whose own commits another writer moved past
+//!   refuses to open (`ESTALE`), and is dropped and taken again then (`hold_cell`).
+//! - An object's cells are held open while it is open or dormant here, so that workerd, which opens
+//!   databases on its loop, never waits there for the daemon (`Extension::hold`).
 //!
 //! The daemon is reached through cladefs's SQLite extension, `libsqlite_cladefs_ext.so`, which
 //! workerd's SQLite loaded (registering the VFS `cladefs`): its C functions grant a cell to the VFS
@@ -66,6 +69,9 @@ pub struct CellsSetup {
     pub wal: bool,
     /// A takeover drops commits only a dead host's WAL holds (`ClusterCells.takeOverLostWal`).
     pub take_over_lost_wal: bool,
+    /// How long a takeover waits for the last leader's host to let a cell go before it takes that
+    /// host's WAL for lost (`ClusterCells.takeOverWaitMs`).
+    pub release_wait: std::time::Duration,
     /// Where the records of facets made and deleted from workerd's synchronous paths are written.
     pub spawn: Spawn,
 }
@@ -73,17 +79,14 @@ pub struct CellsSetup {
 /// Dormant objects this node keeps their cells held open for, to resume at once.
 const DORMANT_MAX: usize = 1024;
 
-/// How long a takeover waits for the last leader's host to let a cell go: a cell whose commits wait
-/// for the host's WAL names that WAL in its head until its host closes it, after its last
-/// connection, and another host's take is refused meanwhile (`EBUSY`).
-const RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Takes `cell` onto this host at `epoch`, waiting out its last host's release of it; past
-/// [`RELEASE_WAIT`], that host's WAL is taken for lost, its commits only it held dropped, if the
+/// Takes `cell` onto this host at `epoch`, waiting out its last host's release of it: a cell whose
+/// commits wait for the host's WAL names that WAL in its head until its host closes it, after its
+/// last connection, and another host's take is refused meanwhile (`EBUSY`). Past the extension's
+/// `release_wait`, that host's WAL is taken for lost, its commits only it held dropped, if the
 /// cluster allows (`takeOverLostWal`). Blocks: on the blocking pool.
 fn take_cell(extension: &Extension, cell: &str, epoch: Epoch) -> Result<()> {
     let what = || format!("taking cell {cell} at {epoch}");
-    let deadline = std::time::Instant::now() + RELEASE_WAIT;
+    let deadline = std::time::Instant::now() + extension.release_wait;
     let mut pause = std::time::Duration::from_millis(20);
     loop {
         match extension.take(cell, epoch, false) {
@@ -94,8 +97,9 @@ fn take_cell(extension: &Extension, cell: &str, epoch: Epoch) -> Result<()> {
             }
             Err(libc::EBUSY) if extension.take_over_lost_wal => {
                 tracing::warn!(
-                    "cluster: cell {cell}: its last host held it past {RELEASE_WAIT:?}: \
-                     dropping the commits only its WAL holds (takeOverLostWal)"
+                    "cluster: cell {cell}: its last host held it past {:?}: dropping the commits \
+                     only its WAL holds (takeOverLostWal)",
+                    extension.release_wait
                 );
                 return extension
                     .take(cell, epoch, true)
@@ -103,6 +107,37 @@ fn take_cell(extension: &Extension, cell: &str, epoch: Epoch) -> Result<()> {
             }
             Err(errno) => return Err(failed(&what(), errno)),
         }
+    }
+}
+
+/// Grants `cell` (unless `name` is its grant already) and holds it open, as workerd's databases on
+/// it need it before they open on workerd's loop: its name. A copy here left behind by another
+/// writer's commits past its own refuses to open (`ESTALE`): it is dropped, and the cell taken
+/// again at `epoch`, as the bucket holds it. Blocks: on the blocking pool.
+fn hold_cell(
+    extension: &Extension,
+    cell: &str,
+    name: Option<String>,
+    epoch: Epoch,
+) -> Result<String> {
+    let name = match name {
+        Some(name) => name,
+        None => extension.grant(cell)?,
+    };
+    match extension.hold(&name) {
+        Ok(()) => Ok(name),
+        Err(libc::ESTALE) => {
+            tracing::warn!(
+                "cluster: cell {cell}: this host's copy is behind: dropped, taken again"
+            );
+            extension.drop_copy(cell)?;
+            take_cell(extension, cell, epoch)?;
+            extension
+                .hold(&name)
+                .map_err(|errno| failed(&format!("holding cell {cell} open"), errno))?;
+            Ok(name)
+        }
+        Err(errno) => Err(failed(&format!("holding cell {cell} open"), errno)),
     }
 }
 
@@ -118,16 +153,27 @@ fn waiting<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
-/// A lane of an object opened here: its cell, the name its database opens by, and the name of the
-/// file workerd says that database is (`database_reset`), once opened.
+/// A lane of an object here: its cell, the name its database opens by, and the name of the file
+/// workerd says that database is (`database_reset`), once opened.
 #[derive(Clone, Debug)]
 struct Lane {
     cell: String,
     name: Option<String>,
     file: Option<String>,
-    /// Whether its name holds the cell open (`Extension::hold`): while the object is open here, so
-    /// that workerd's databases open on its loop without waiting for the cell to open.
+    /// Whether its name holds the cell open (`Extension::hold`): while the object is open or
+    /// dormant here, so that workerd's databases open on its loop without waiting for the cell.
     held: bool,
+}
+
+impl Lane {
+    fn new(cell: String) -> Self {
+        Self {
+            cell,
+            name: None,
+            file: None,
+            held: false,
+        }
+    }
 }
 
 /// The last component of `path`, a database's file as workerd names it.
@@ -135,26 +181,36 @@ fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// An object this node leads: the epoch, its lanes' cells, and their names.
+/// An object here: the epoch, its lanes' cells and their names, and when it was last closed here
+/// (`serial`), which tells one closing's eviction from the next's and dormant objects' age.
 #[derive(Clone, Debug)]
 struct Object {
     epoch: Epoch,
     lanes: BTreeMap<String, Lane>,
+    serial: u64,
 }
 
+/// Where an object is on this node. Every lane named in an object of `objects` or `dormant` (or
+/// `retiring`) is held, and nothing else is: an object leaving the three lets go of its holds and
+/// names (`Cells::let_go`).
 pub struct Cells {
     bucket: Bucket,
     extension: Extension,
+    /// Objects open here.
     objects: RefCell<HashMap<String, Object>>,
     /// New objects' first epochs, opened at the claim, until their databases open.
     opened: RefCell<HashMap<String, Epoch>>,
-    /// Objects workerd closed, until their eviction.
+    /// Objects workerd closed, until their eviction syncs them.
     retiring: RefCell<HashMap<String, Object>>,
-    /// Objects evicted here at an epoch: this host's copies of their cells are current.
+    /// Objects evicted here, their cells synced and still held: the next request here resumes them
+    /// at once, at their epoch.
     dormant: RefCell<HashMap<String, Object>>,
     /// An object's operations on its lanes, one at a time: a facet made and one deleted under the
     /// same name never cross.
     turns: RefCell<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Objects whose facets' records failed to be written: their next commit fails (`settle`).
+    unrecorded: Rc<RefCell<HashMap<String, Error>>>,
+    serial: std::cell::Cell<u64>,
     spawn: Spawn,
 }
 
@@ -174,8 +230,16 @@ impl Cells {
             retiring: RefCell::default(),
             dormant: RefCell::default(),
             turns: RefCell::default(),
+            unrecorded: Rc::default(),
+            serial: std::cell::Cell::new(0),
             spawn: Rc::clone(&setup.spawn),
         })
+    }
+
+    fn next_serial(&self) -> u64 {
+        let serial = self.serial.get() + 1;
+        self.serial.set(serial);
+        serial
     }
 
     /// Where the cluster's bucket names `ns/actor`'s lanes' cells.
@@ -187,17 +251,22 @@ impl Cells {
         Arc::clone(self.turns.borrow_mut().entry(key.to_owned()).or_default())
     }
 
-    /// Runs `work` on the server's loop in `key`'s turn, which it takes now if it is free, so that
-    /// whatever takes the turn after this call waits for `work`.
-    fn in_turn(&self, key: &str, work: impl Future<Output = ()> + 'static) {
+    /// Writes an object's facets' records on the server's loop in `key`'s turn, which it takes now
+    /// if it is free, so that whatever takes the turn after this call waits for them; a failure
+    /// fails the object's next commit (`settle`).
+    fn in_turn(&self, key: &str, work: impl Future<Output = Result<()>> + 'static) {
         let turn = self.turn(key);
         let held = Arc::clone(&turn).try_lock_owned();
+        let (unrecorded, key) = (Rc::clone(&self.unrecorded), key.to_owned());
         (self.spawn)(Box::pin(async move {
             let _turn = match held {
                 Ok(held) => held,
                 Err(_) => turn.lock_owned().await,
             };
-            work.await;
+            if let Err(e) = work.await {
+                tracing::error!("cluster: {key}: writing its facets' records: {e}");
+                unrecorded.borrow_mut().entry(key).or_insert(e);
+            }
         }));
     }
 
@@ -251,8 +320,9 @@ impl Cells {
     }
 
     /// Take the object over at `led.epoch`: its cells, every lane's, onto this host at the epoch,
-    /// fencing the old leader, then the epoch opened. Its root's database's cell is granted, ready
-    /// for workerd to open.
+    /// fencing the old leader, then the epoch opened. Its root's database's cell is held, ready
+    /// for workerd to open. A takeover that fails leaves what this node kept of the object as it
+    /// was, for the next to try again.
     pub async fn take_over(
         &self,
         leadership: &Leadership,
@@ -267,59 +337,71 @@ impl Cells {
         if self.objects.borrow().contains_key(&key) {
             return Ok(());
         }
-        let fresh = self.opened.borrow().get(&key) == Some(&led.epoch);
         // Closed here, its eviction still syncing or done: this host wrote its cells last, at
         // that epoch. An eviction still to come finds the object gone and lets it be.
         let retiring = self.retiring.borrow_mut().remove(&key);
         let previous = retiring.or_else(|| self.dormant.borrow_mut().remove(&key));
+        let kept = previous.clone();
+        match self
+            .taking(leadership, ns, actor, led, file, previous)
+            .await
+        {
+            Ok(object) => {
+                self.objects.borrow_mut().insert(key, object);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(kept) = kept {
+                    self.dormant.borrow_mut().insert(key, kept);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// What `take_over` does, from what this node kept of the object (`previous`): the object open.
+    async fn taking(
+        &self,
+        leadership: &Leadership,
+        ns: &str,
+        actor: &str,
+        led: &Led,
+        file: &str,
+        previous: Option<Object>,
+    ) -> Result<Object> {
+        let key = object_key(ns, actor);
+        let fresh = self.opened.borrow().get(&key) == Some(&led.epoch);
         // Woken where it was closed, leader.json unchanged: its cells are placed here at the
-        // epoch, and this host's copies are current.
+        // epoch, held, and this host's copies are current.
         if led.recover.is_none() {
             let Some(mut object) = previous.filter(|o| o.epoch == led.epoch) else {
                 return Err(Error::Replica(format!("{key}: not open here, nor dormant")));
             };
-            self.grant_root(&mut object, file).await?;
+            self.hold_root(&mut object, file).await?;
             tracing::info!(
                 "cluster: {key} epoch {} resumes on {} cells",
                 led.epoch,
                 object.lanes.len()
             );
-            self.objects.borrow_mut().insert(key, object);
-            return Ok(());
+            return Ok(object);
         }
-        // This host's copies are its own last writes if it closed the epoch the takeover
-        // recovers; any other copy here is behind another host's and is dropped.
-        let current = previous
-            .as_ref()
-            .is_some_and(|o| Some(o.epoch) == led.recover);
-        // Its names here: kept with copies that are current, which they open again; else taken
-        // back, as the copies go.
-        let mut names = BTreeMap::new();
-        if let Some(previous) = previous {
-            if current {
-                names.extend(
-                    (previous.lanes.into_iter())
-                        .filter_map(|(lane, l)| Some((lane, (l.name?, l.held)))),
-                );
-            } else {
-                self.let_go(previous, true).await;
-            }
-        }
-        let recorded = self.recorded(ns, actor).await?;
+        // A new epoch. This host's copies need no dropping: a cell opens as the bucket holds it,
+        // this host's commits after (`hold_cell` drops one another writer moved past). Their names
+        // here go on, held as they were.
+        let mut names: BTreeMap<String, (Option<String>, bool)> = previous
+            .map(|o| {
+                o.lanes
+                    .into_iter()
+                    .map(|(lane, l)| (lane, (l.name, l.held)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut lanes = BTreeMap::new();
-        for (lane, cell) in recorded {
+        for (lane, cell) in self.recorded(ns, actor).await? {
             let extension = self.extension.clone();
             let (taking, epoch) = (cell.clone(), led.epoch);
-            blocking(move || {
-                if !current {
-                    extension.drop_copy(&taking)?;
-                }
-                take_cell(&extension, &taking, epoch)
-            })
-            .await?;
-            let (name, held) = names
-                .remove(&lane)
-                .map_or((None, false), |(n, h)| (Some(n), h));
+            blocking(move || take_cell(&extension, &taking, epoch)).await?;
+            let (name, held) = names.remove(&lane).unwrap_or((None, false));
             lanes.insert(
                 lane,
                 Lane {
@@ -330,26 +412,36 @@ impl Cells {
                 },
             );
         }
+        // Names of lanes the bucket names no cell for any more: let go.
+        let gone: Vec<(String, Lane)> = (names.into_iter())
+            .filter_map(|(lane, (name, held))| {
+                Some((
+                    lane,
+                    Lane {
+                        cell: String::new(),
+                        name: Some(name?),
+                        file: None,
+                        held,
+                    },
+                ))
+            })
+            .collect();
+        self.let_go_lanes(gone.into_iter().map(|(_, l)| l).collect(), true)
+            .await;
         if !lanes.contains_key(DB) {
             let cell = self.make_lane(ns, actor, DB, led.epoch).await?;
-            lanes.insert(
-                DB.to_owned(),
-                Lane {
-                    cell,
-                    name: None,
-                    file: None,
-                    held: false,
-                },
-            );
+            lanes.insert(DB.to_owned(), Lane::new(cell));
         }
         let mut object = Object {
             epoch: led.epoch,
             lanes,
+            serial: 0,
         };
         // A new object opened its epoch at its claim; any other opens it now, its cells fenced.
         if fresh {
             self.opened.borrow_mut().remove(&key);
         } else if !leadership.open(ns, actor, led.epoch).await? {
+            self.let_go(object, true).await;
             return Err(Error::Replica(format!(
                 "{key}: epoch {} was superseded before it opened",
                 led.epoch
@@ -360,13 +452,16 @@ impl Cells {
             led.epoch,
             object.lanes.len()
         );
-        self.grant_root(&mut object, file).await?;
-        self.objects.borrow_mut().insert(key, object);
-        Ok(())
+        if let Err(e) = self.hold_root(&mut object, file).await {
+            self.let_go(object, true).await;
+            return Err(e);
+        }
+        Ok(object)
     }
 
-    /// Grants the root's database's cell, unless granted already; workerd names its file `file`.
-    async fn grant_root(&self, object: &mut Object, file: &str) -> Result<()> {
+    /// Holds the root's database's cell, unless held already; workerd names its file `file`.
+    async fn hold_root(&self, object: &mut Object, file: &str) -> Result<()> {
+        let epoch = object.epoch;
         let Some(lane) = object.lanes.get_mut(DB) else {
             return Err(Error::Replica(
                 "an object without its database's cell".into(),
@@ -376,16 +471,7 @@ impl Cells {
         if !lane.held {
             let extension = self.extension.clone();
             let (cell, name) = (lane.cell.clone(), lane.name.clone());
-            let name = blocking(move || {
-                let name = match name {
-                    Some(name) => name,
-                    None => extension.grant(&cell)?,
-                };
-                extension.hold(&name)?;
-                Ok(name)
-            })
-            .await?;
-            lane.name = Some(name);
+            lane.name = Some(blocking(move || hold_cell(&extension, &cell, name, epoch)).await?);
             lane.held = true;
         }
         Ok(())
@@ -410,8 +496,8 @@ impl Cells {
         Ok(true)
     }
 
-    /// The name lane `lane` of an object open here opens by, its cell taken, made, and granted as
-    /// needed: a facet's, as it starts, its database the file workerd names `file`.
+    /// The name lane `lane` of an object open here opens by, its cell made and held as needed: a
+    /// facet's, as it starts, its database the file workerd names `file`.
     pub async fn open_lane(&self, ns: &str, actor: &str, lane: &str, file: &str) -> Result<String> {
         let key = object_key(ns, actor);
         let turn = self.turn(&key);
@@ -433,21 +519,18 @@ impl Cells {
             None => (self.make_lane(ns, actor, lane, epoch).await?, None),
         };
         let extension = self.extension.clone();
-        let granting = cell.clone();
-        let name = blocking(move || {
-            let name = match name {
-                Some(name) => name,
-                None => extension.grant(&granting)?,
-            };
-            extension.hold(&name)?;
-            Ok(name)
-        })
-        .await?;
+        let holding = cell.clone();
+        let name = blocking(move || hold_cell(&extension, &holding, name, epoch)).await?;
         let mut objects = self.objects.borrow_mut();
-        let object = objects
-            .get_mut(&key)
-            .filter(|o| o.epoch == epoch)
-            .ok_or_else(|| Error::Replica(format!("{key} left this node as its lane opened")))?;
+        let Some(object) = objects.get_mut(&key).filter(|o| o.epoch == epoch) else {
+            // Left this node meanwhile, its holds let go: this one too.
+            drop(objects);
+            self.extension.release(&name);
+            self.extension.revoke(&name);
+            return Err(Error::Replica(format!(
+                "{key} left this node as its lane opened"
+            )));
+        };
         let file = Some(file_name(file).to_owned());
         object.lanes.insert(
             lane.to_owned(),
@@ -474,8 +557,7 @@ impl Cells {
     }
 
     /// The lanes of an object's subtree `prefix` (a facet's, with its descendants'), their cells
-    /// deleted and no longer named: a facet deleted. On the loop thread, waiting, as workerd's
-    /// facet API is synchronous; its turn is free then, as the loop runs nothing else meanwhile.
+    /// deleted and no longer named: a facet deleted.
     pub fn delete_lanes(&self, ns: &str, actor: &str, prefix: &str) -> Result<()> {
         let key = object_key(ns, actor);
         let gone = {
@@ -483,11 +565,9 @@ impl Cells {
             let object = objects
                 .get_mut(&key)
                 .ok_or_else(|| Error::Replica(format!("{key} is not open here")))?;
-            let gone: Vec<(String, Lane)> = object
-                .lanes
-                .iter()
+            let gone: Vec<(String, Lane)> = (object.lanes.iter())
                 .filter(|(lane, _)| lane.starts_with(prefix))
-                .map(|(lane, cell)| (lane.clone(), cell.clone()))
+                .map(|(lane, l)| (lane.clone(), l.clone()))
                 .collect();
             object.lanes.retain(|lane, _| !lane.starts_with(prefix));
             gone
@@ -496,9 +576,10 @@ impl Cells {
         Ok(())
     }
 
-    /// Deletes `lanes`' cells, their names taken back, and the bucket's records of them: the
-    /// records first, so that no record ever names a cell gone, then the cells, in the object's
-    /// turn. A cell whose deletion fails is left to the daemon's bucket, named by nothing.
+    /// Deletes `lanes`' cells, their names let go, and the bucket's records of them: the records
+    /// first, so that no record ever names a cell gone, then the cells, in the object's turn. A
+    /// record not deleted fails the object's next commit; a cell whose deletion fails is left to
+    /// the daemon's bucket, named by nothing.
     fn delete_cells(&self, ns: &str, actor: &str, lanes: Vec<(String, Lane)>) {
         if lanes.is_empty() {
             return;
@@ -509,25 +590,32 @@ impl Cells {
         let bucket = self.bucket.clone();
         let object = key.clone();
         self.in_turn(&key, async move {
-            for (lane, Lane { cell, name, .. }) in lanes {
+            for (
+                lane,
+                Lane {
+                    cell, name, held, ..
+                },
+            ) in lanes
+            {
                 if let Some(name) = &name {
-                    extension.release(name);
+                    if held {
+                        extension.release(name);
+                    }
                     extension.revoke(name);
                 }
-                if let Err(e) = bucket.delete(&format!("{records}{lane}")).await {
-                    tracing::error!("cluster: {object}: unnaming the cell of lane {lane}: {e}");
-                    continue;
-                }
+                bucket.delete(&format!("{records}{lane}")).await?;
                 let extension = extension.clone();
                 if let Err(e) = blocking(move || extension.delete(&cell)).await {
                     tracing::warn!("cluster: {object}: deleting the cell of lane {lane}: {e}");
                 }
             }
+            Ok(())
         });
     }
 
     /// The lanes of an object's subtree `dst` replaced by forks of `src`'s, as they are now: a facet
-    /// cloned. On the loop thread, waiting, so no commit comes between the forks of one tree.
+    /// cloned. On the loop thread, waiting, so no commit comes between the forks of one tree; their
+    /// records written behind, before the object's next commit (`settle`).
     pub fn clone_lanes(&self, ns: &str, actor: &str, src: &str, dst: &str) -> Result<()> {
         self.delete_lanes(ns, actor, dst)?;
         let key = object_key(ns, actor);
@@ -536,9 +624,7 @@ impl Cells {
             let object = objects
                 .get(&key)
                 .ok_or_else(|| Error::Replica(format!("{key} is not open here")))?;
-            let sources: Vec<(String, String)> = object
-                .lanes
-                .iter()
+            let sources: Vec<(String, String)> = (object.lanes.iter())
                 .filter_map(|(lane, l)| {
                     let rest = lane.strip_prefix(src)?;
                     Some((format!("{dst}{rest}"), l.cell.clone()))
@@ -557,32 +643,23 @@ impl Cells {
         let records = self.lanes_key(ns, actor);
         let bucket = self.bucket.clone();
         let named = forks.clone();
-        let object = key.clone();
         self.in_turn(&key, async move {
             for (lane, fork) in named {
                 let record = format!("{records}{lane}");
-                match bucket
+                if bucket
                     .put_if(&record, fork.into_bytes(), Guard::Absent)
-                    .await
+                    .await?
+                    .is_none()
                 {
-                    Ok(Some(_)) => {}
-                    Ok(None) => tracing::error!("cluster: {object}: {record} named another cell"),
-                    Err(e) => tracing::error!("cluster: {object}: naming {record}: {e}"),
+                    return Err(Error::Replica(format!("{record} named another cell")));
                 }
             }
+            Ok(())
         });
         let mut objects = self.objects.borrow_mut();
         if let Some(object) = objects.get_mut(&key).filter(|o| o.epoch == epoch) {
             for (lane, cell) in forks {
-                object.lanes.insert(
-                    lane,
-                    Lane {
-                        cell,
-                        name: None,
-                        file: None,
-                        held: false,
-                    },
-                );
+                object.lanes.insert(lane, Lane::new(cell));
             }
         }
         Ok(())
@@ -598,27 +675,21 @@ impl Cells {
                 return Ok(());
             };
             let file = file_name(file);
-            let Some(lane) = object
-                .lanes
-                .iter()
+            let Some(lane) = (object.lanes.iter())
                 .find(|(_, l)| l.file.as_deref() == Some(file))
                 .map(|(lane, _)| lane.clone())
             else {
                 return Ok(());
             };
-            let lane = lane.as_str();
             let Some(prefix) = lane.strip_suffix(DB) else {
                 return Ok(());
             };
-            let gone: Vec<(String, Lane)> = object
-                .lanes
-                .iter()
-                .filter(|(l, _)| l.starts_with(prefix) && l.as_str() != lane)
+            let below = |l: &str| l.starts_with(prefix) && l != lane;
+            let gone: Vec<(String, Lane)> = (object.lanes.iter())
+                .filter(|(l, _)| below(l))
                 .map(|(l, c)| (l.clone(), c.clone()))
                 .collect();
-            object
-                .lanes
-                .retain(|l, _| !(l.starts_with(prefix) && l.as_str() != lane));
+            object.lanes.retain(|l, _| !below(l));
             gone
         };
         self.delete_cells(ns, actor, gone);
@@ -627,10 +698,17 @@ impl Cells {
 
     /// Once the object's lane operations so far, facets' records among them, are done: what a
     /// commit waits for, as workerd holds a facet's creation or deletion until its commit, so that
-    /// it is durable once it returns.
-    pub async fn settle(&self, ns: &str, actor: &str) {
-        let turn = self.turn(&object_key(ns, actor));
+    /// it is durable once it returns. A record not written fails it, and the object leaves this
+    /// node, so that its next request takes it over from what the bucket records.
+    pub async fn settle(&self, ns: &str, actor: &str) -> Result<()> {
+        let key = object_key(ns, actor);
+        let turn = self.turn(&key);
         drop(turn.lock().await);
+        let Some(e) = self.unrecorded.borrow_mut().remove(&key) else {
+            return Ok(());
+        };
+        self.close(ns, actor);
+        Err(Error::Replica(format!("{key}: its facets' records: {e}")))
     }
 
     /// Whether an object is open here, or opened by its claim.
@@ -650,20 +728,21 @@ impl Cells {
         self.opened.borrow_mut().remove(&key);
         let object = self.objects.borrow_mut().remove(&key);
         tracing::info!("cluster: {key} closed here (open: {})", object.is_some());
-        if let Some(object) = object {
+        if let Some(mut object) = object {
+            object.serial = self.next_serial();
             self.retiring.borrow_mut().insert(key, object);
         }
     }
 
-    /// Keep an object workerd evicted: its names taken back, its cells synced to the daemon's
-    /// bucket, so that the next leader, here or elsewhere, finds what it committed; this host's
-    /// copies remembered as current.
-    pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) {
+    /// Keep an object workerd evicted: its cells synced to the daemon's bucket, so that the next
+    /// leader, here or elsewhere, finds what it committed, and held still, dormant, so that the
+    /// next request here resumes it at once. Whether its cells synced: a handoff releases no object
+    /// whose cells hold commits the bucket lacks.
+    pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) -> bool {
         let key = object_key(ns, actor);
-        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here, its
-        // cells current and held open.
+        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here.
         let Some(object) = self.retiring.borrow().get(&key).cloned() else {
-            return;
+            return false;
         };
         let extension = self.extension.clone();
         let cells: Vec<String> = object.lanes.values().map(|l| l.cell.clone()).collect();
@@ -674,47 +753,66 @@ impl Cells {
             Ok(())
         })
         .await;
+        // This closing's, unless resumed meanwhile, or closed again, whose own eviction decides.
+        let mine = self
+            .retiring
+            .borrow()
+            .get(&key)
+            .is_some_and(|o| o.serial == object.serial);
+        if !mine {
+            return synced.is_ok();
+        }
         let Some(object) = self.retiring.borrow_mut().remove(&key) else {
-            // Resumed here meanwhile.
-            return;
+            return false;
         };
         tracing::info!("cluster: {key} evicted at epoch {epoch}: {synced:?}");
-        match synced {
-            // Dormant, its cells still held, as the log store keeps a dormant object's file: the
-            // next request here opens it at once. Bounded: the oldest dormant object lets go.
-            Ok(()) if object.epoch == epoch => {
-                let oldest = {
-                    let dormant = self.dormant.borrow();
-                    (dormant.len() >= DORMANT_MAX)
-                        .then(|| dormant.keys().next().cloned())
-                        .flatten()
-                };
-                if let Some(oldest) = oldest
-                    && let Some(gone) = self.dormant.borrow_mut().remove(&oldest)
-                {
-                    self.let_go(gone, false).await;
-                }
-                self.dormant.borrow_mut().insert(key, object);
-            }
-            Ok(()) => self.let_go(object, false).await,
-            // Not dormant: the next takeover here drops this host's copies and takes the cells
-            // from the daemon's bucket, which the daemon keeps uploading to.
-            Err(e) => {
-                tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}");
-                self.let_go(object, false).await;
-            }
+        if object.epoch != epoch {
+            self.let_go(object, true).await;
+            return false;
         }
+        if let Err(e) = &synced {
+            // Dormant still, held: the commits the bucket lacks are this host's, which a resume
+            // here serves and the next eviction syncs; a takeover elsewhere waits for them.
+            tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}");
+        }
+        // Bounded: past DORMANT_MAX, the dormant object closed longest ago lets go.
+        let oldest = {
+            let dormant = self.dormant.borrow();
+            (dormant.len() >= DORMANT_MAX)
+                .then(|| {
+                    dormant
+                        .iter()
+                        .min_by_key(|(_, o)| o.serial)
+                        .map(|(k, _)| k.clone())
+                })
+                .flatten()
+        };
+        if let Some(oldest) = oldest
+            && let Some(gone) = self.dormant.borrow_mut().remove(&oldest)
+        {
+            self.let_go(gone, true).await;
+        }
+        self.dormant.borrow_mut().insert(key, object);
+        synced.is_ok()
     }
 
     /// Lets go of `object`'s cells held here, and with `revoke`, of their names; their copies stay.
     async fn let_go(&self, object: Object, revoke: bool) {
-        let extension = self.extension.clone();
-        let named: Vec<(bool, String)> = object
-            .lanes
-            .into_values()
+        self.let_go_lanes(object.lanes.into_values().collect(), revoke)
+            .await;
+    }
+
+    async fn let_go_lanes(&self, lanes: Vec<Lane>, revoke: bool) {
+        let named: Vec<(bool, String)> = lanes
+            .into_iter()
             .filter_map(|l| Some((l.held, l.name?)))
             .collect();
-        let released = blocking(move || {
+        if named.is_empty() {
+            return;
+        }
+        let extension = self.extension.clone();
+        // Ok(()) always: `release` and `revoke` say what fails themselves.
+        let _ = blocking(move || {
             for (held, name) in &named {
                 if *held {
                     extension.release(name);
@@ -726,8 +824,6 @@ impl Cells {
             Ok(())
         })
         .await;
-        // Ok(()) always: `release` and `revoke` say what fails themselves.
-        drop(released);
     }
 
     /// The epoch this node closed an object at, its eviction syncing its cells or done: the next
@@ -738,8 +834,9 @@ impl Cells {
         retiring.or_else(|| self.dormant.borrow().get(&key).map(|o| o.epoch))
     }
 
-    /// Forget an object this node handed off: its copies of the object's cells dropped, as the
-    /// next leader writes them elsewhere.
+    /// Forget an object this node handed off, its cells synced: their holds and names let go at
+    /// once, so that the next leader takes them as soon as workerd's databases are closed, and
+    /// this host's copies dropped behind the handoff.
     pub async fn forget(&self, ns: &str, actor: &str) {
         let key = object_key(ns, actor);
         let Some(object) = self.dormant.borrow_mut().remove(&key) else {
@@ -748,10 +845,9 @@ impl Cells {
         };
         tracing::info!("cluster: {key} handed off: letting its cells go");
         let cells: Vec<String> = object.lanes.values().map(|l| l.cell.clone()).collect();
-        // At once, so that the next leader takes them as soon as workerd's databases are closed.
         self.let_go(object, true).await;
-        // Behind the handoff: a copy a cell still closing keeps (EBUSY), or one left by a failure,
-        // is dropped by the next takeover here, as one behind; it costs this host's disk alone.
+        // A copy a cell still closing keeps (EBUSY) stays: it opens as the bucket holds the cell,
+        // should this host take it again; it costs this host's disk alone meanwhile.
         let extension = self.extension.clone();
         (self.spawn)(Box::pin(async move {
             let dropped = blocking(move || {
@@ -767,12 +863,15 @@ impl Cells {
         }));
     }
 
-    /// Forget an object that left this node.
+    /// Forget an object that left this node: its holds and names let go.
     pub fn close(&self, ns: &str, actor: &str) {
         let key = object_key(ns, actor);
         if let Some(object) = self.objects.borrow_mut().remove(&key) {
-            for name in object.lanes.values().filter_map(|l| l.name.as_ref()) {
-                self.extension.release(name);
+            for lane in object.lanes.values() {
+                let Some(name) = &lane.name else { continue };
+                if lane.held {
+                    self.extension.release(name);
+                }
                 self.extension.revoke(name);
             }
         }

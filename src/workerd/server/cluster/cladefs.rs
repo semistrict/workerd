@@ -63,6 +63,9 @@ pub(crate) struct Extension {
     take_flags: u32,
     /// Whether a takeover may drop a dead host's WAL (`ClusterCells.takeOverLostWal`).
     pub(crate) take_over_lost_wal: bool,
+    /// How long a takeover waits for the last leader's host to let a cell go
+    /// (`ClusterCells.takeOverWaitMs`).
+    pub(crate) release_wait: std::time::Duration,
     /// The flags of a cell made or forked: `WAL`.
     make_flags: u32,
 }
@@ -158,6 +161,7 @@ impl Extension {
             capacity: setup.capacity,
             take_flags: wal,
             take_over_lost_wal: setup.take_over_lost_wal,
+            release_wait: setup.release_wait,
             make_flags: wal,
         })
     }
@@ -197,13 +201,15 @@ impl Extension {
     }
 
     /// Holds the cell granted as `name` open, as a connection does, so that the databases
-    /// workerd opens on it, on its loop, find it open. Blocks while the cell opens.
-    pub(crate) fn hold(&self, name: &str) -> Result<()> {
-        let held = c_string("a name", name)?;
+    /// workerd opens on it, on its loop, find it open. Blocks while the cell opens. Or the errno
+    /// it was refused with: `ESTALE` for this host's copy left behind by another writer's commits
+    /// past its own, which is dropped and the cell taken again.
+    pub(crate) fn hold(&self, name: &str) -> std::result::Result<(), c_int> {
+        let held = CString::new(name).map_err(|_| libc::EINVAL)?;
         // SAFETY: a C string.
         match unsafe { (self.functions.hold)(held.as_ptr()) } {
             0 => Ok(()),
-            errno => Err(failed("holding a cell open", errno)),
+            errno => Err(errno),
         }
     }
 

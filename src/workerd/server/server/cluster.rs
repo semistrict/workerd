@@ -420,6 +420,7 @@ fn cells_setup(
         capacity: cells.get_capacity(),
         wal: cells.get_wal(),
         take_over_lost_wal: cells.get_take_over_lost_wal(),
+        release_wait: std::time::Duration::from_millis(cells.get_take_over_wait_ms().into()),
         spawn: {
             let factory = Rc::clone(factory);
             Rc::new(move |task| factory.spawn_detached(task))

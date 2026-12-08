@@ -286,7 +286,16 @@ impl Cluster {
     /// leader's epoch fences anything else. Answers whether it was released.
     pub async fn hand_off_actor(&self, ns: &str, actor: &str, epoch: u64) -> Result<bool> {
         self.close_actor(ns, actor);
-        self.evict_actor(ns, actor, epoch).await;
+        if let Some(cells) = &self.cells {
+            // Released only once the daemon's bucket holds what it committed: else the next
+            // leader takes it once this host's daemon lets its cells go, after its lease.
+            if !cells.evict(ns, actor, epoch).await {
+                tracing::warn!("cluster: {ns}/{actor}: its cells did not sync: not handed off");
+                return Ok(false);
+            }
+        } else {
+            self.leaders.evict(ns, actor, epoch).await;
+        }
         self.release_actor(ns, actor, epoch).await
     }
 
@@ -352,10 +361,7 @@ impl Cluster {
         match &self.cells {
             // SQLite's commit returned once the daemon had it, in the host's WAL with `wal`; what
             // is left is the facets' records the object's lanes changed.
-            Some(cells) => {
-                cells.settle(ns, actor).await;
-                Ok(())
-            }
+            Some(cells) => cells.settle(ns, actor).await,
             None => self.leaders.commit(&self.leadership, ns, actor).await,
         }
     }
@@ -497,7 +503,10 @@ impl Cluster {
     /// Keep an object workerd evicted, uploading what the bucket lacks.
     pub async fn evict_actor(&self, ns: &str, actor: &str, epoch: u64) {
         match &self.cells {
-            Some(cells) => cells.evict(ns, actor, epoch).await,
+            Some(cells) => {
+                // Unsynced, it stays dormant here, held: the next eviction syncs it.
+                cells.evict(ns, actor, epoch).await;
+            }
             None => self.leaders.evict(ns, actor, epoch).await,
         }
     }
