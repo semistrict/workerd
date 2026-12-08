@@ -188,6 +188,8 @@ struct Object {
     epoch: Epoch,
     lanes: BTreeMap<String, Lane>,
     serial: u64,
+    /// Whether its cells synced at its last eviction: the daemon's bucket holds what it committed.
+    synced: bool,
 }
 
 /// Where an object is on this node. Every lane named in an object of `objects` or `dormant` (or
@@ -436,6 +438,7 @@ impl Cells {
             epoch: led.epoch,
             lanes,
             serial: 0,
+            synced: false,
         };
         // A new object opened its epoch at its claim; any other opens it now, its cells fenced.
         if fresh {
@@ -742,7 +745,9 @@ impl Cells {
         let key = object_key(ns, actor);
         // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here.
         let Some(object) = self.retiring.borrow().get(&key).cloned() else {
-            return false;
+            // Evicted before, or not here at all: synced as its last eviction left it, or nothing
+            // of it here to sync.
+            return self.dormant.borrow().get(&key).is_none_or(|o| o.synced);
         };
         let extension = self.extension.clone();
         let cells: Vec<String> = object.lanes.values().map(|l| l.cell.clone()).collect();
@@ -762,9 +767,10 @@ impl Cells {
         if !mine {
             return synced.is_ok();
         }
-        let Some(object) = self.retiring.borrow_mut().remove(&key) else {
+        let Some(mut object) = self.retiring.borrow_mut().remove(&key) else {
             return false;
         };
+        object.synced = synced.is_ok();
         tracing::info!("cluster: {key} evicted at epoch {epoch}: {synced:?}");
         if object.epoch != epoch {
             self.let_go(object, true).await;
