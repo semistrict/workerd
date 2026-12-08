@@ -47,6 +47,7 @@ mod aws_auth;
 mod bucket;
 mod capture;
 mod cells;
+mod cladefs;
 mod client;
 pub mod cluster;
 pub mod compose;

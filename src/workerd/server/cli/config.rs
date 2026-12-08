@@ -168,7 +168,13 @@ impl Config {
                 (key, bucket, stop_timeout)
             }
         };
-        if join.is_none() && key.is_none() && bucket.is_none() && stop_timeout.is_none() {
+        let cells = var.map(cells_environment).unwrap_or_default();
+        if join.is_none()
+            && key.is_none()
+            && bucket.is_none()
+            && stop_timeout.is_none()
+            && cells.is_empty()
+        {
             return Ok(self);
         }
         let mut message = capnp::message::Builder::new_default();
@@ -190,6 +196,20 @@ impl Config {
         }
         if let Some(timeout) = stop_timeout {
             cluster.set_stop_timeout_ms(timeout);
+        }
+        if !cells.is_empty() {
+            let mut setting = if cluster.has_cells() {
+                cluster.get_cells().map_err(usage)?
+            } else {
+                cluster.init_cells()
+            };
+            for (field, value) in &cells {
+                match *field {
+                    CLUSTER_CELLS_EXTENSION => setting.set_extension(value.as_str()),
+                    CLUSTER_CELLS_VM_SOCKET => setting.set_vm_socket(value.as_str()),
+                    _ => setting.set_control_socket(value.as_str()),
+                }
+            }
         }
         Ok(Self(words_from_bytes(
             &capnp::serialize::write_message_to_words(&message),
@@ -499,6 +519,24 @@ pub const CLUSTER_KEY: &str = "WORKERD_CLUSTER_KEY";
 pub const CLUSTER_KEY_FILE: &str = "WORKERD_CLUSTER_KEY_FILE";
 /// The environment variable that holds the cluster bucket, over the config's.
 pub const CLUSTER_BUCKET: &str = "WORKERD_CLUSTER_BUCKET";
+/// The environment variables that set `cluster.cells`'s `extension`, `vmSocket` and
+/// `controlSocket` over the config's: each instance's own host's daemon and its build's extension,
+/// where the instances' configs are one. Setting any keeps objects' databases in cells.
+pub const CLUSTER_CELLS_EXTENSION: &str = "WORKERD_CLUSTER_CELLS_EXTENSION";
+pub const CLUSTER_CELLS_VM_SOCKET: &str = "WORKERD_CLUSTER_CELLS_VM_SOCKET";
+pub const CLUSTER_CELLS_CONTROL_SOCKET: &str = "WORKERD_CLUSTER_CELLS_CONTROL_SOCKET";
+
+/// The `cluster.cells` fields the environment sets, by variable.
+fn cells_environment(var: Env<'_>) -> Vec<(&'static str, String)> {
+    [
+        CLUSTER_CELLS_EXTENSION,
+        CLUSTER_CELLS_VM_SOCKET,
+        CLUSTER_CELLS_CONTROL_SOCKET,
+    ]
+    .into_iter()
+    .filter_map(|name| Some((name, non_blank(&var(name)?)?)))
+    .collect()
+}
 
 /// The shortest cluster key. The server refuses a shorter one in the config; one from the
 /// environment is refused here, where the error can name its source.
