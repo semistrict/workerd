@@ -465,6 +465,10 @@ class ClusterNode {
     this.#closed = new Promise((resolve) => {
       child.once('exit', (code, signal) => resolve({ code, signal }));
     });
+    // Said, so that a node that died is told from one that refused.
+    child.once('exit', (code, signal) => {
+      process.stderr.write(`[${this.#nodeId}] exited: code=${code} signal=${signal}\n`);
+    });
 
     await new Promise((resolve, reject) => {
       child.once('spawn', resolve).once('error', reject);
