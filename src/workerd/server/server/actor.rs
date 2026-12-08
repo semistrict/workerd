@@ -2417,6 +2417,11 @@ impl ActorContainer {
             if ns.container().is_some() {
                 ns.factory.containers().stop(unique_key, &self.key).await;
             }
+            // On cells, its databases close before the handoff syncs and releases them: the
+            // next leader takes a cell once this host's daemon has let it go.
+            if let Ok(storage) = ns.storage() {
+                ffi::actor_storage_close_cells(storage, &self.key);
+            }
             if let Some(led) = led
                 && led.hand_off().await
             {

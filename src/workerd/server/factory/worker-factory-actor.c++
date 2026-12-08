@@ -288,6 +288,20 @@ kj::Own<SqliteDatabase::Vfs> actor_storage_vfs(const ActorStorage& storage) {
       .attach(kj::addRef(impl));
 }
 
+void actor_storage_close_cells(const ActorStorage& storage, ::rust::Str rootKey) {
+  auto& impl = storage.getImpl();
+  // Its databases' paths: `<rootKey>.sqlite` and its facets' `<rootKey>.<n>.sqlite`.
+  auto prefix = kj::str(rootKey, '.');
+  kj::Vector<kj::String> closed;
+  for (auto& entry: impl.openCells) {
+    if (entry.key.startsWith(prefix)) {
+      entry.value->close();
+      closed.add(kj::str(entry.key));
+    }
+  }
+  for (auto& key: closed) impl.openCells.erase(key);
+}
+
 void actor_storage_delete_facet(const ActorStorage& storage,
     ::rust::Str rootKey,
     kj::Maybe<uint32_t> parentFacetId,
