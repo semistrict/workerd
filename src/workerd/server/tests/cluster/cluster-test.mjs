@@ -1008,7 +1008,7 @@ test('cluster: a DO started by a forwarded request keeps its name', async () => 
       '/identity?name=named'
     );
     // The forwarded request woke it on node 0.
-    await nodes[0].waitForStderr(/epoch 1 resumes at \d+/, 5000);
+    await nodes[0].waitForStderr(/epoch 1 resumes (at|on) \d+/, 5000);
     const local = await fetchJson(nodes[0].httpPort, '/identity?name=named');
     for (const { body } of [forwarded, local]) {
       assert.strictEqual(body.nodeId, nodes[0].nodeId);
@@ -2401,7 +2401,8 @@ test('cluster: a DO reopened where it was closed resumes its epoch', async () =>
     assert.strictEqual(record.epoch, 1, JSON.stringify(record));
     // No session 2, whose name is `zd`.
     assert.deepStrictEqual(await bucket.list(`${prefix}/snapshot/zd/`), []);
-    assert.match(node.stderr, /epoch 1 resumes at \d+/);
+    // The log store resumes at a frame of its log; cells resume on the object's cells.
+    assert.match(node.stderr, /epoch 1 resumes (at|on) \d+/);
   });
 });
 

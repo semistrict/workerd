@@ -262,20 +262,32 @@ impl Cells {
             return Ok(());
         }
         let fresh = self.opened.borrow().get(&key) == Some(&led.epoch);
-        let dormant = self.dormant.borrow_mut().remove(&key);
-        // Woken where it was evicted, leader.json unchanged: its cells are placed here at the
+        // Closed here, its eviction still syncing or done: this host wrote its cells last, at
+        // that epoch. An eviction still to come finds the object gone and lets it be.
+        let retiring = self.retiring.borrow_mut().remove(&key);
+        let previous = retiring.or_else(|| self.dormant.borrow_mut().remove(&key));
+        // Woken where it was closed, leader.json unchanged: its cells are placed here at the
         // epoch, and this host's copies are current.
         if led.recover.is_none() {
-            let Some(mut object) = dormant.filter(|o| o.epoch == led.epoch) else {
+            let Some(mut object) = previous.filter(|o| o.epoch == led.epoch) else {
                 return Err(Error::Replica(format!("{key}: not open here, nor dormant")));
             };
+            // Names of its own: an eviction still syncing takes back the ones it had.
+            for lane in object.lanes.values_mut() {
+                lane.name = None;
+            }
             self.grant_root(&mut object, file).await?;
+            tracing::info!(
+                "cluster: {key} epoch {} resumes on {} cells",
+                led.epoch,
+                object.lanes.len()
+            );
             self.objects.borrow_mut().insert(key, object);
             return Ok(());
         }
-        // This host's copies are its own last writes if it evicted the epoch the takeover
+        // This host's copies are its own last writes if it closed the epoch the takeover
         // recovers; any other copy here is behind another host's and is dropped.
-        let current = dormant
+        let current = previous
             .as_ref()
             .is_some_and(|o| Some(o.epoch) == led.recover);
         let recorded = self.recorded(ns, actor).await?;
@@ -605,48 +617,58 @@ impl Cells {
     /// copies remembered as current.
     pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) {
         let key = object_key(ns, actor);
-        let Some(mut object) = self.retiring.borrow_mut().remove(&key) else {
+        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here, its
+        // cells current, with names of its own (`take_over`).
+        let Some(object) = self.retiring.borrow().get(&key).cloned() else {
             return;
         };
         let extension = self.extension.clone();
-        let lanes = std::mem::take(&mut object.lanes);
+        let lanes = object.lanes.clone();
         let synced = blocking(move || {
-            let mut kept = BTreeMap::new();
-            for (lane, Lane { cell, name, .. }) in lanes {
+            for Lane { cell, name, .. } in lanes.values() {
                 if let Some(name) = name {
-                    extension.revoke(&name);
+                    extension.revoke(name);
                 }
-                extension.sync(&cell)?;
-                kept.insert(
-                    lane,
-                    Lane {
-                        cell,
-                        name: None,
-                        file: None,
-                    },
-                );
+                extension.sync(cell)?;
             }
-            Ok(kept)
+            Ok(())
         })
         .await;
+        let mut retiring = self.retiring.borrow_mut();
+        // Taken over here meanwhile: nothing more to keep.
+        let Some(object) = retiring.remove(&key) else {
+            return;
+        };
+        drop(retiring);
         match synced {
-            Ok(lanes) if object.epoch == epoch => {
-                object.lanes = lanes;
+            Ok(()) if object.epoch == epoch => {
+                let lanes = object.lanes.into_iter().map(|(lane, l)| {
+                    let kept = Lane {
+                        cell: l.cell,
+                        name: None,
+                        file: None,
+                    };
+                    (lane, kept)
+                });
+                let object = Object {
+                    epoch,
+                    lanes: lanes.collect(),
+                };
                 self.dormant.borrow_mut().insert(key, object);
             }
-            Ok(_) => {}
+            Ok(()) => {}
             // Not dormant: the next takeover here drops this host's copies and takes the cells
             // from the daemon's bucket, which the daemon keeps uploading to.
             Err(e) => tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}"),
         }
     }
 
-    /// The epoch this node evicted an object at, its cells synced.
+    /// The epoch this node closed an object at, its eviction syncing its cells or done: the next
+    /// request here resumes it at that epoch, its cells current here.
     pub fn dormant(&self, ns: &str, actor: &str) -> Option<Epoch> {
-        self.dormant
-            .borrow()
-            .get(&object_key(ns, actor))
-            .map(|o| o.epoch)
+        let key = object_key(ns, actor);
+        let retiring = self.retiring.borrow().get(&key).map(|o| o.epoch);
+        retiring.or_else(|| self.dormant.borrow().get(&key).map(|o| o.epoch))
     }
 
     /// Forget an object this node handed off: its copies of the object's cells dropped, as the
