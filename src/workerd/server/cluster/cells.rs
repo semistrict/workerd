@@ -572,6 +572,14 @@ impl Cells {
         Ok(())
     }
 
+    /// Once the object's lane operations so far, facets' records among them, are done: what a
+    /// commit waits for, as workerd holds a facet's creation or deletion until its commit, so that
+    /// it is durable once it returns.
+    pub async fn settle(&self, ns: &str, actor: &str) {
+        let turn = self.turn(&object_key(ns, actor));
+        drop(turn.lock().await);
+    }
+
     /// Whether an object is open here, or opened by its claim.
     pub fn holds(&self, ns: &str, actor: &str) -> bool {
         let key = object_key(ns, actor);

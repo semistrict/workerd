@@ -350,8 +350,12 @@ impl Cluster {
     /// Make an object's captured commits durable in the bucket.
     pub async fn sync_actor(&self, ns: &str, actor: &str) -> Result<()> {
         match &self.cells {
-            // SQLite's commit returned once the daemon had it, in the host's WAL with `wal`.
-            Some(_) => Ok(()),
+            // SQLite's commit returned once the daemon had it, in the host's WAL with `wal`; what
+            // is left is the facets' records the object's lanes changed.
+            Some(cells) => {
+                cells.settle(ns, actor).await;
+                Ok(())
+            }
             None => self.leaders.commit(&self.leadership, ns, actor).await,
         }
     }
