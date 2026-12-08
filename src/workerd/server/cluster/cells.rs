@@ -747,23 +747,24 @@ impl Cells {
             return;
         };
         tracing::info!("cluster: {key} handed off: letting its cells go");
+        let cells: Vec<String> = object.lanes.values().map(|l| l.cell.clone()).collect();
+        // At once, so that the next leader takes them as soon as workerd's databases are closed.
+        self.let_go(object, true).await;
+        // Behind the handoff: a copy a cell still closing keeps (EBUSY), or one left by a failure,
+        // is dropped by the next takeover here, as one behind; it costs this host's disk alone.
         let extension = self.extension.clone();
-        let dropped = blocking(move || {
-            for lane in object.lanes.values() {
-                if let Some(name) = &lane.name {
-                    extension.release(name);
-                    extension.revoke(name);
+        (self.spawn)(Box::pin(async move {
+            let dropped = blocking(move || {
+                for cell in &cells {
+                    extension.drop_copy(cell)?;
                 }
-                extension.drop_copy(&lane.cell)?;
+                Ok(())
+            })
+            .await;
+            if let Err(e) = dropped {
+                tracing::warn!("cluster: {key}: dropping its cells' copies after handoff: {e}");
             }
-            Ok(())
-        })
-        .await;
-        // A copy left behind is dropped by the next takeover here, as one behind; it costs this
-        // host's disk alone meanwhile.
-        if let Err(e) = dropped {
-            tracing::warn!("cluster: {key}: dropping its cells' copies after handoff: {e}");
-        }
+        }));
     }
 
     /// Forget an object that left this node.

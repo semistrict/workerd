@@ -304,22 +304,14 @@ impl Extension {
         self.of_cell("syncing", self.functions.sync, cell)
     }
 
-    /// Drops this host's copy of `cell`. A host with no copy has none to drop.
+    /// Drops this host's copy of `cell`. A host with no copy (`ENOENT`) has none to drop.
     pub(crate) fn drop_copy(&self, cell: &str) -> Result<()> {
-        match self.of_cell("dropping", self.functions.drop, cell) {
-            Err(Error::Replica(_)) if !self.has_copy(cell) => Ok(()),
-            dropped => dropped,
-        }
-    }
-
-    /// Whether the daemon keeps a copy of `cell` here: a sync of one it has none of says so.
-    fn has_copy(&self, cell: &str) -> bool {
-        let Ok(id) = c_string("a cell", cell) else {
-            return false;
-        };
+        let id = c_string("a cell", cell)?;
         // SAFETY: C strings.
-        let errno = unsafe { (self.functions.sync)(self.control_socket.as_ptr(), id.as_ptr()) };
-        errno != libc::ENOENT
+        match unsafe { (self.functions.drop)(self.control_socket.as_ptr(), id.as_ptr()) } {
+            0 | libc::ENOENT => Ok(()),
+            errno => Err(failed(&format!("dropping cell {cell}"), errno)),
+        }
     }
 
     pub(crate) fn delete(&self, cell: &str) -> Result<()> {
