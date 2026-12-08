@@ -70,6 +70,9 @@ pub struct CellsSetup {
     pub spawn: Spawn,
 }
 
+/// Dormant objects this node keeps their cells held open for, to resume at once.
+const DORMANT_MAX: usize = 1024;
+
 /// How long a takeover waits for the last leader's host to let a cell go: a cell whose commits wait
 /// for the host's WAL names that WAL in its head until its host closes it, after its last
 /// connection, and another host's take is refused meanwhile (`EBUSY`).
@@ -293,23 +296,13 @@ impl Cells {
         // back, as the copies go.
         let mut names = BTreeMap::new();
         if let Some(previous) = previous {
-            let held: Vec<(String, String)> = previous
-                .lanes
-                .into_iter()
-                .filter_map(|(lane, l)| Some((lane, l.name?)))
-                .collect();
             if current {
-                names.extend(held);
+                names.extend(
+                    (previous.lanes.into_iter())
+                        .filter_map(|(lane, l)| Some((lane, (l.name?, l.held)))),
+                );
             } else {
-                let extension = self.extension.clone();
-                blocking(move || {
-                    for (_, name) in held {
-                        extension.release(&name);
-                        extension.revoke(&name);
-                    }
-                    Ok(())
-                })
-                .await?;
+                self.let_go(previous, true).await;
             }
         }
         let recorded = self.recorded(ns, actor).await?;
@@ -324,14 +317,16 @@ impl Cells {
                 take_cell(&extension, &taking, epoch)
             })
             .await?;
-            let name = names.remove(&lane);
+            let (name, held) = names
+                .remove(&lane)
+                .map_or((None, false), |(n, h)| (Some(n), h));
             lanes.insert(
                 lane,
                 Lane {
                     cell,
                     name,
                     file: None,
-                    held: false,
+                    held,
                 },
             );
         }
@@ -663,8 +658,8 @@ impl Cells {
     /// copies remembered as current.
     pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) {
         let key = object_key(ns, actor);
-        // Seen as closed here (`dormant`) while it syncs, still held: a request meanwhile resumes
-        // it here, its cells current and open, and the eviction lets it be.
+        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here, its
+        // cells current and held open.
         let Some(object) = self.retiring.borrow().get(&key).cloned() else {
             return;
         };
@@ -678,47 +673,58 @@ impl Cells {
         })
         .await;
         let Some(object) = self.retiring.borrow_mut().remove(&key) else {
-            // Resumed here meanwhile, its holds with it.
+            // Resumed here meanwhile.
             return;
         };
-        // Let go, so that the daemon lets the cells go once workerd's databases close; their names
-        // kept, which open them again here if it resumes.
+        match synced {
+            // Dormant, its cells still held, as the log store keeps a dormant object's file: the
+            // next request here opens it at once. Bounded: the oldest dormant object lets go.
+            Ok(()) if object.epoch == epoch => {
+                let oldest = {
+                    let dormant = self.dormant.borrow();
+                    (dormant.len() >= DORMANT_MAX)
+                        .then(|| dormant.keys().next().cloned())
+                        .flatten()
+                };
+                if let Some(oldest) = oldest
+                    && let Some(gone) = self.dormant.borrow_mut().remove(&oldest)
+                {
+                    self.let_go(gone, false).await;
+                }
+                self.dormant.borrow_mut().insert(key, object);
+            }
+            Ok(()) => self.let_go(object, false).await,
+            // Not dormant: the next takeover here drops this host's copies and takes the cells
+            // from the daemon's bucket, which the daemon keeps uploading to.
+            Err(e) => {
+                tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}");
+                self.let_go(object, false).await;
+            }
+        }
+    }
+
+    /// Lets go of `object`'s cells held here, and with `revoke`, of their names; their copies stay.
+    async fn let_go(&self, object: Object, revoke: bool) {
         let extension = self.extension.clone();
-        let names: Vec<String> = object
+        let named: Vec<(bool, String)> = object
             .lanes
-            .values()
-            .filter(|l| l.held)
-            .filter_map(|l| l.name.clone())
+            .into_values()
+            .filter_map(|l| Some((l.held, l.name?)))
             .collect();
         let released = blocking(move || {
-            for name in &names {
-                extension.release(name);
+            for (held, name) in &named {
+                if *held {
+                    extension.release(name);
+                }
+                if revoke {
+                    extension.revoke(name);
+                }
             }
             Ok(())
         })
         .await;
-        match synced.and(released) {
-            Ok(()) if object.epoch == epoch => {
-                let lanes = object.lanes.into_iter().map(|(lane, l)| {
-                    let kept = Lane {
-                        cell: l.cell,
-                        name: l.name,
-                        file: None,
-                        held: false,
-                    };
-                    (lane, kept)
-                });
-                let object = Object {
-                    epoch,
-                    lanes: lanes.collect(),
-                };
-                self.dormant.borrow_mut().insert(key, object);
-            }
-            Ok(()) => {}
-            // Not dormant: the next takeover here drops this host's copies and takes the cells
-            // from the daemon's bucket, which the daemon keeps uploading to.
-            Err(e) => tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}"),
-        }
+        // Ok(()) always: `release` and `revoke` say what fails themselves.
+        drop(released);
     }
 
     /// The epoch this node closed an object at, its eviction syncing its cells or done: the next
