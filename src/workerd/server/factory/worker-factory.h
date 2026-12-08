@@ -362,6 +362,10 @@ void actor_storage_delete_facet(const ActorStorage& storage,
 // cells): it registers what it registers for good, a VFS among them.
 void sqlite_load_extension(::rust::Str path);
 
+// In a cluster on cladefs cells, closes the databases of the root actor `rootKey` and its facets,
+// so that the host's daemon lets their cells go: before a handoff releases the object.
+void actor_storage_close_cells(const ActorStorage& storage, ::rust::Str rootKey);
+
 void actor_storage_clone_facet(const ActorStorage& storage,
     ::rust::Str rootKey,
     kj::Maybe<uint32_t> parentFacetId,

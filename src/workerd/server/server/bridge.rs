@@ -657,6 +657,9 @@ pub mod ffi {
             parent_facet_id: KjMaybe<u32>,
             name: &str,
         ) -> Result<()>;
+        /// In a cluster on cladefs cells, closes the databases of the root actor `root_key` and
+        /// its facets, so that the host's daemon lets their cells go: before a handoff.
+        fn actor_storage_close_cells(storage: &ActorStorage, root_key: &str);
         /// Loads the SQLite extension at `path` into workerd's SQLite, for the process: cladefs's,
         /// whose VFS `cladefs` a cluster on cells opens objects' databases on
         /// (`ClusterConfig.cells`).

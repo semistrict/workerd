@@ -1769,6 +1769,11 @@ impl ActorContainer {
                 let e = crate::Error::from(e);
                 tracing::warn!("stopping {}'s container: {}", self.key, e.description());
             }
+            // On cells, its databases close before the handoff syncs and releases them: the
+            // next leader takes a cell once this host's daemon has let it go.
+            if let Ok(storage) = ns.storage() {
+                ffi::actor_storage_close_cells(storage, &self.key);
+            }
             if let Some(led) = led
                 && led.hand_off().await
             {
