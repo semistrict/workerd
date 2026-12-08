@@ -122,6 +122,9 @@ struct Lane {
     cell: String,
     name: Option<String>,
     file: Option<String>,
+    /// Whether its name holds the cell open (`Extension::hold`): while the object is open here, so
+    /// that workerd's databases open on its loop without waiting for the cell to open.
+    held: bool,
 }
 
 /// The last component of `path`, a database's file as workerd names it.
@@ -272,10 +275,6 @@ impl Cells {
             let Some(mut object) = previous.filter(|o| o.epoch == led.epoch) else {
                 return Err(Error::Replica(format!("{key}: not open here, nor dormant")));
             };
-            // Names of its own: an eviction still syncing takes back the ones it had.
-            for lane in object.lanes.values_mut() {
-                lane.name = None;
-            }
             self.grant_root(&mut object, file).await?;
             tracing::info!(
                 "cluster: {key} epoch {} resumes on {} cells",
@@ -290,6 +289,29 @@ impl Cells {
         let current = previous
             .as_ref()
             .is_some_and(|o| Some(o.epoch) == led.recover);
+        // Its names here: kept with copies that are current, which they open again; else taken
+        // back, as the copies go.
+        let mut names = BTreeMap::new();
+        if let Some(previous) = previous {
+            let held: Vec<(String, String)> = previous
+                .lanes
+                .into_iter()
+                .filter_map(|(lane, l)| Some((lane, l.name?)))
+                .collect();
+            if current {
+                names.extend(held);
+            } else {
+                let extension = self.extension.clone();
+                blocking(move || {
+                    for (_, name) in held {
+                        extension.release(&name);
+                        extension.revoke(&name);
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+        }
         let recorded = self.recorded(ns, actor).await?;
         let mut lanes = BTreeMap::new();
         for (lane, cell) in recorded {
@@ -302,12 +324,14 @@ impl Cells {
                 take_cell(&extension, &taking, epoch)
             })
             .await?;
+            let name = names.remove(&lane);
             lanes.insert(
                 lane,
                 Lane {
                     cell,
-                    name: None,
+                    name,
                     file: None,
+                    held: false,
                 },
             );
         }
@@ -319,6 +343,7 @@ impl Cells {
                     cell,
                     name: None,
                     file: None,
+                    held: false,
                 },
             );
         }
@@ -353,10 +378,20 @@ impl Cells {
             ));
         };
         lane.file = Some(file_name(file).to_owned());
-        if lane.name.is_none() {
+        if !lane.held {
             let extension = self.extension.clone();
-            let cell = lane.cell.clone();
-            lane.name = Some(blocking(move || extension.grant(&cell)).await?);
+            let (cell, name) = (lane.cell.clone(), lane.name.clone());
+            let name = blocking(move || {
+                let name = match name {
+                    Some(name) => name,
+                    None => extension.grant(&cell)?,
+                };
+                extension.hold(&name)?;
+                Ok(name)
+            })
+            .await?;
+            lane.name = Some(name);
+            lane.held = true;
         }
         Ok(())
     }
@@ -393,18 +428,26 @@ impl Cells {
                 .ok_or_else(|| Error::Replica(format!("{key} is not open here")))?;
             (object.epoch, object.lanes.get(lane).cloned())
         };
-        let cell = match known {
+        let (cell, name) = match known {
             Some(Lane {
-                name: Some(name), ..
+                name: Some(name),
+                held: true,
+                ..
             }) => return Ok(name),
-            Some(Lane {
-                cell, name: None, ..
-            }) => cell,
-            None => self.make_lane(ns, actor, lane, epoch).await?,
+            Some(Lane { cell, name, .. }) => (cell, name),
+            None => (self.make_lane(ns, actor, lane, epoch).await?, None),
         };
         let extension = self.extension.clone();
         let granting = cell.clone();
-        let name = blocking(move || extension.grant(&granting)).await?;
+        let name = blocking(move || {
+            let name = match name {
+                Some(name) => name,
+                None => extension.grant(&granting)?,
+            };
+            extension.hold(&name)?;
+            Ok(name)
+        })
+        .await?;
         let mut objects = self.objects.borrow_mut();
         let object = objects
             .get_mut(&key)
@@ -417,6 +460,7 @@ impl Cells {
                 cell,
                 name: Some(name.clone()),
                 file,
+                held: true,
             },
         );
         Ok(name)
@@ -472,6 +516,7 @@ impl Cells {
         self.in_turn(&key, async move {
             for (lane, Lane { cell, name, .. }) in lanes {
                 if let Some(name) = &name {
+                    extension.release(name);
                     extension.revoke(name);
                 }
                 if let Err(e) = bucket.delete(&format!("{records}{lane}")).await {
@@ -540,6 +585,7 @@ impl Cells {
                         cell,
                         name: None,
                         file: None,
+                        held: false,
                     },
                 );
             }
@@ -618,16 +664,18 @@ impl Cells {
     pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) {
         let key = object_key(ns, actor);
         // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here, its
-        // cells current, with names of its own (`take_over`).
+        // cells current, held again by the names it keeps (`take_over`).
         let Some(object) = self.retiring.borrow().get(&key).cloned() else {
             return;
         };
         let extension = self.extension.clone();
         let lanes = object.lanes.clone();
         let synced = blocking(move || {
+            // Let go, so that the daemon lets the cells go once workerd's databases close; their
+            // names kept, which open them again here if it resumes.
             for Lane { cell, name, .. } in lanes.values() {
                 if let Some(name) = name {
-                    extension.revoke(name);
+                    extension.release(name);
                 }
                 extension.sync(cell)?;
             }
@@ -645,8 +693,9 @@ impl Cells {
                 let lanes = object.lanes.into_iter().map(|(lane, l)| {
                     let kept = Lane {
                         cell: l.cell,
-                        name: None,
+                        name: l.name,
                         file: None,
+                        held: false,
                     };
                     (lane, kept)
                 });
@@ -681,6 +730,10 @@ impl Cells {
         let extension = self.extension.clone();
         let dropped = blocking(move || {
             for lane in object.lanes.values() {
+                if let Some(name) = &lane.name {
+                    extension.release(name);
+                    extension.revoke(name);
+                }
                 extension.drop_copy(&lane.cell)?;
             }
             Ok(())
@@ -698,6 +751,7 @@ impl Cells {
         let key = object_key(ns, actor);
         if let Some(object) = self.objects.borrow_mut().remove(&key) {
             for name in object.lanes.values().filter_map(|l| l.name.as_ref()) {
+                self.extension.release(name);
                 self.extension.revoke(name);
             }
         }

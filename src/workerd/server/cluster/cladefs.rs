@@ -46,6 +46,8 @@ struct Functions {
     sync: OfCell,
     drop: OfCell,
     delete: OfCell,
+    hold: Revoke,
+    release: Revoke,
 }
 
 /// The extension, its functions found in the library workerd's SQLite loaded, and the daemon's
@@ -136,6 +138,12 @@ impl Extension {
                 delete: std::mem::transmute::<*mut libc::c_void, OfCell>(find(
                     c"sqlite_cladefs_delete",
                 )?),
+                hold: std::mem::transmute::<*mut libc::c_void, Revoke>(find(
+                    c"sqlite_cladefs_hold",
+                )?),
+                release: std::mem::transmute::<*mut libc::c_void, Revoke>(find(
+                    c"sqlite_cladefs_release",
+                )?),
             }
         };
         let wal = if setup.wal { WAL } else { 0 };
@@ -183,6 +191,32 @@ impl Extension {
         if errno != 0 && errno != libc::ENOENT {
             tracing::warn!(
                 "cluster cells: revoking a name: {}",
+                std::io::Error::from_raw_os_error(errno)
+            );
+        }
+    }
+
+    /// Holds the cell granted as `name` open, as a connection does, so that the databases
+    /// workerd opens on it, on its loop, find it open. Blocks while the cell opens.
+    pub(crate) fn hold(&self, name: &str) -> Result<()> {
+        let held = c_string("a name", name)?;
+        // SAFETY: a C string.
+        match unsafe { (self.functions.hold)(held.as_ptr()) } {
+            0 => Ok(()),
+            errno => Err(failed("holding a cell open", errno)),
+        }
+    }
+
+    /// Lets go of a hold `hold` took. One never taken is none to let go of.
+    pub(crate) fn release(&self, name: &str) {
+        let Ok(held) = c_string("a name", name) else {
+            return;
+        };
+        // SAFETY: a C string.
+        let errno = unsafe { (self.functions.release)(held.as_ptr()) };
+        if errno != 0 && errno != libc::ENOENT {
+            tracing::warn!(
+                "cluster cells: letting go of a cell held open: {}",
                 std::io::Error::from_raw_os_error(errno)
             );
         }
