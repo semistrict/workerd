@@ -57,8 +57,10 @@ pub(crate) struct Extension {
     control_socket: CString,
     tenant: u64,
     capacity: u64,
-    /// The flags of a take: `WAL`, `DROP_WAL`.
+    /// The flags of a take: `WAL`, to which a take that drops a dead host's WAL adds `DROP_WAL`.
     take_flags: u32,
+    /// Whether a takeover may drop a dead host's WAL (`ClusterCells.takeOverLostWal`).
+    pub(crate) take_over_lost_wal: bool,
     /// The flags of a cell made or forked: `WAL`.
     make_flags: u32,
 }
@@ -69,7 +71,7 @@ fn c_string(what: &str, text: impl Into<Vec<u8>>) -> Result<CString> {
 }
 
 /// What a call that failed with `errno` says.
-fn failed(what: &str, errno: c_int) -> Error {
+pub(crate) fn failed(what: &str, errno: c_int) -> Error {
     Error::Replica(format!(
         "{what}: {}",
         std::io::Error::from_raw_os_error(errno)
@@ -137,11 +139,6 @@ impl Extension {
             }
         };
         let wal = if setup.wal { WAL } else { 0 };
-        let drop_wal = if setup.take_over_lost_wal {
-            DROP_WAL
-        } else {
-            0
-        };
         Ok(Self {
             functions,
             vm_socket: c_string("vmSocket", setup.vm_socket.as_os_str().as_encoded_bytes())?,
@@ -151,7 +148,8 @@ impl Extension {
             )?,
             tenant: setup.tenant,
             capacity: setup.capacity,
-            take_flags: wal | drop_wal,
+            take_flags: wal,
+            take_over_lost_wal: setup.take_over_lost_wal,
             make_flags: wal,
         })
     }
@@ -210,9 +208,17 @@ impl Extension {
         }
     }
 
-    /// Takes `cell` onto this host at the placement `token`, fencing its writer elsewhere.
-    pub(crate) fn take(&self, cell: &str, token: Epoch) -> Result<()> {
-        let id = c_string("a cell", cell)?;
+    /// Takes `cell` onto this host at the placement `token`, fencing its writer elsewhere, and,
+    /// with `drop_wal`, dropping the commits only another host's WAL holds: or the errno it was
+    /// refused with, `EBUSY` while the cell's head names another host's WAL.
+    pub(crate) fn take(
+        &self,
+        cell: &str,
+        token: Epoch,
+        drop_wal: bool,
+    ) -> std::result::Result<(), c_int> {
+        let id = CString::new(cell).map_err(|_| libc::EINVAL)?;
+        let flags = self.take_flags | if drop_wal { DROP_WAL } else { 0 };
         // SAFETY: C strings.
         let errno = unsafe {
             (self.functions.take)(
@@ -220,12 +226,12 @@ impl Extension {
                 id.as_ptr(),
                 token,
                 self.capacity,
-                self.take_flags,
+                flags,
             )
         };
         match errno {
             0 => Ok(()),
-            errno => Err(failed(&format!("taking cell {cell} at {token}"), errno)),
+            errno => Err(errno),
         }
     }
 
