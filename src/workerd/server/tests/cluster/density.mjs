@@ -378,7 +378,13 @@ const report = {
 };
 console.log(JSON.stringify({ host: report.host }));
 for (const mode of MODES) {
-  report.results.push(await runMode(mode, dir));
+  // A mode that fails to start says so, and the others still run.
+  try {
+    report.results.push(await runMode(mode, dir));
+  } catch (err) {
+    console.log(JSON.stringify({ mode, failed: String(err.stack ?? err) }));
+    report.results.push({ mode, steps: [], stopped: `failed: ${err}` });
+  }
 }
 if (options.out !== undefined)
   await writeFile(options.out, JSON.stringify(report, null, 2));
