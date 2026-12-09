@@ -240,9 +240,11 @@ export class ClusterNode {
       child.once('error', () => resolve({ code: null, signal: null }));
     });
     // Said, so that a node that died is told from one that refused.
+    // A quiet node says the end of its stderr then, which it mirrored none of.
     child.once('exit', (code, signal) => {
+      const tail = this.#verbose ? '' : this.#stderrBuffer.slice(-8192);
       process.stderr.write(
-        `[${this.#nodeId}] exited: code=${code} signal=${signal}\n`
+        `[${this.#nodeId}] exited: code=${code} signal=${signal}\n${tail}`
       );
     });
 
