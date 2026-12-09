@@ -2050,6 +2050,65 @@ async function facetAdd(port, name, path) {
   return r.body.count;
 }
 
+// A facet's lane record the bucket refuses fails the object's next commit (`Cells::settle`), which
+// discards the tenure: the object comes back from the bucket's records, without the lane whose
+// record failed, rather than keep it here as if recorded (Codex's review of the cells store,
+// review 995).
+test(
+  'cluster: a facet record the bucket refuses fails the commit and keeps no lane',
+  {
+    skip:
+      !CELLS && 'cells only: a facet is a cell lane, recorded in the bucket',
+  },
+  async () => {
+    await withCluster(1, async ({ nodes, bucket }) => {
+      const [node] = nodes;
+      const first = await fetchJson(node.httpPort, '/increment?name=records');
+      assert.strictEqual(first.status, 200, JSON.stringify(first.body));
+      await bucket.setFaults([
+        {
+          prefix: `${objectPrefix(first.body.id)}/cells/`,
+          method: 'PUT',
+          status: 500,
+          times: 1000,
+        },
+      ]);
+      const refused = await fetchJson(
+        node.httpPort,
+        '/facet-add?name=records&path=f',
+        { timeoutMs: 20_000 }
+      );
+      assert.notStrictEqual(
+        refused.status,
+        200,
+        `a facet whose record failed was acknowledged: ${JSON.stringify(refused.body)}`
+      );
+      assert((await bucket.faultHits())[0] > 0, 'no lane record was written');
+      await bucket.setFaults([]);
+      // The object again, from the bucket's records: a facet of no record is a new one.
+      let after = null;
+      const until = Date.now() + 15_000;
+      while (Date.now() < until) {
+        after = await fetchJson(
+          node.httpPort,
+          '/facet-add?name=records&path=f',
+          {
+            timeoutMs: 20_000,
+          }
+        );
+        if (after.status === 200) break;
+        await sleep(200);
+      }
+      assert.strictEqual(after.status, 200, JSON.stringify(after.body));
+      assert.strictEqual(
+        after.body.count,
+        1,
+        'the lane whose record failed was kept: its facet counted on'
+      );
+    });
+  }
+);
+
 test('cluster: a DO reopened where it was closed resumes its epoch', async () => {
   await withCluster(1, async ({ nodes, bucket }) => {
     const [node] = nodes;
