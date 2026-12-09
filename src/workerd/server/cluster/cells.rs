@@ -736,7 +736,10 @@ impl Cells {
         let key = object_key(ns, actor);
         let turn = self.turn(&key);
         drop(turn.lock().await);
-        if let Some(e) = self.unrecorded.borrow_mut().remove(&key) {
+        // Taken out in a statement of its own: the borrow goes with it, before `close` borrows
+        // `unrecorded` again (an `if let`'s scrutinee would hold it through its body).
+        let failed = self.unrecorded.borrow_mut().remove(&key);
+        if let Some(e) = failed {
             self.close(ns, actor);
             return Err(Error::Replica(format!("{key}: its facets' records: {e}")));
         }
