@@ -12,6 +12,8 @@ using Workerd = import "/workerd/workerd.capnp";
 # its storage.
 const bare :Workerd.Config = (
   services = [
+    # The disk the benchmark names for every mode, which this one keeps nothing on.
+    ( name = "local", disk = ( writable = true ) ),
     ( name = "main",
       worker = (
         modules = [
