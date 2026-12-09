@@ -5,6 +5,7 @@
 // Density benchmark: how many Durable Objects one workerd instance holds live at once, and what
 // each costs, with their databases where each storage mode keeps them (Linux only, as it reads
 // /proc):
+//   bare     no storage (ephemeral objects): what an object costs workerd before its storage;
 //   local    workerd's default, a SQLite file each on the instance's disk;
 //   cluster  one instance of a cluster on a fake S3, its files under the cluster's log;
 //   cells    the same, the files SQLite cells of a cladefs daemon beside it (CLUSTER_CELLS_CLADEFSD
@@ -17,7 +18,7 @@
 // the first step that fails a request or more, or runs past `--step-seconds`, or leaves under a
 // tenth of the host's memory available. Objects stay live (density.wd-test's `preventEviction`).
 //
-//   bazel run //src/workerd/server/tests/cluster:density -- [--modes=local,cluster,cells]
+//   bazel run //src/workerd/server/tests/cluster:density -- [--modes=bare,local,cluster,cells]
 //     [--steps=1000,2000,5000,...] [--parallel=128] [--bytes=100] [--step-seconds=600]
 //     [--cells-memory=4GiB] [--dir=DIR] [--out=FILE]
 //
@@ -69,7 +70,7 @@ for (const key of Object.keys(options)) {
   assert(known.includes(key), `no option --${key}: ${known.join(', ')}`);
 }
 const MODES = (
-  options.modes ?? (CELLS ? 'local,cluster,cells' : 'local,cluster')
+  options.modes ?? (CELLS ? 'bare,local,cluster,cells' : 'bare,local,cluster')
 ).split(',');
 const STEPS = (
   options.steps ?? '1000,2000,5000,10000,20000,50000,100000,200000,500000'
@@ -81,7 +82,10 @@ const BYTES = Number(options.bytes ?? 100);
 const STEP_SECONDS = Number(options['step-seconds'] ?? 600);
 const CELLS_MEMORY = options['cells-memory'] ?? '4GiB';
 for (const mode of MODES) {
-  assert(['local', 'cluster', 'cells'].includes(mode), `no mode ${mode}`);
+  assert(
+    ['bare', 'local', 'cluster', 'cells'].includes(mode),
+    `no mode ${mode}`
+  );
   assert(
     mode !== 'cells' || CELLS,
     'cells need CLUSTER_CELLS_CLADEFSD and CLUSTER_CELLS_EXTENSION'
@@ -202,13 +206,13 @@ async function start(mode, root) {
   const node = {
     binary: env.WORKERD_BINARY,
     config: env.DENSITY_CONFIG,
-    configName: mode === 'local' ? 'local' : 'cluster',
+    configName: mode === 'cells' ? 'cluster' : mode,
     localPath,
     disk: 'local',
     nodeId: 'density',
     verbose: false,
   };
-  if (mode === 'local') {
+  if (mode === 'bare' || mode === 'local') {
     const workerd = new ClusterNode(node);
     await workerd.start();
     return { workerd, stop: () => workerd.stop({ signal: 'SIGKILL' }) };

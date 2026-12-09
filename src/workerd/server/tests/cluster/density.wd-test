@@ -8,6 +8,29 @@
 
 using Workerd = import "/workerd/workerd.capnp";
 
+# Objects with no storage (ephemeral), each a count in memory: what an object costs workerd before
+# its storage.
+const bare :Workerd.Config = (
+  services = [
+    ( name = "main",
+      worker = (
+        modules = [
+          ( name = "density-worker.js", esModule = embed "density-worker.js" ),
+        ],
+        compatibilityDate = "2026-01-01",
+        bindings = [
+          ( name = "CELL", durableObjectNamespace = "Bare" ),
+          ( name = "BARE", json = "true" ),
+        ],
+        durableObjectNamespaces = [
+          ( className = "Bare", ephemeralLocal = void, preventEviction = true ),
+        ],
+      )
+    ),
+  ],
+  sockets = .sockets,
+);
+
 # workerd's default: each object's database a SQLite file on the instance's disk.
 const local :Workerd.Config = (
   services = .services,
