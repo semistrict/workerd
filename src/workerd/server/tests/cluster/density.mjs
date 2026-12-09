@@ -78,6 +78,7 @@ const known = [
   'step-seconds',
   'cells-memory',
   'upload-interval',
+  'cells-bucket',
   'dir',
   'out',
 ];
@@ -96,6 +97,14 @@ const PARALLEL = Number(options.parallel ?? 128);
 const BYTES = Number(options.bytes ?? 100);
 const STEP_SECONDS = Number(options['step-seconds'] ?? 600);
 const CELLS_MEMORY = options['cells-memory'] ?? '4GiB';
+// The cells' bucket: `file`, a directory on the cells' disk, which syncs each object it writes
+// there (the default); or `s3`, the fake S3 a cluster's own bucket is, which keeps its objects in
+// memory, as cluster mode's uploads go: the modes compared on one bucket.
+const CELLS_BUCKET = options['cells-bucket'] ?? 'file';
+assert(
+  ['file', 's3'].includes(CELLS_BUCKET),
+  `no cells bucket ${CELLS_BUCKET}`
+);
 // How long a cell's commits wait at most for their upload: cladefs's default (1 s) unless given. A
 // cell on the host's WAL is durable before it is uploaded.
 const UPLOAD_INTERVAL =
@@ -285,6 +294,7 @@ async function start(mode, root) {
         memory: CELLS_MEMORY,
         embedded: mode === 'embedded',
         uploadInterval: UPLOAD_INTERVAL,
+        s3Port: CELLS_BUCKET === 's3' ? s3.port : undefined,
       })
     : null;
   const workerd = new ClusterNode({
@@ -791,6 +801,7 @@ const report = {
     STEP_SECONDS,
     CELLS_MEMORY,
     UPLOAD_INTERVAL,
+    CELLS_BUCKET,
     WORKLOAD,
     ...(WORKLOAD === 'traffic' ? { TRAFFIC } : {}),
     ...(WORKLOAD === 'reopen' ? { IDLE_SECONDS } : {}),

@@ -315,9 +315,25 @@ export class CellsHost {
   #dir;
   #embedded;
 
-  constructor(dir, embedded) {
+  #s3Port;
+
+  constructor(dir, embedded, s3Port) {
     this.#dir = dir;
     this.#embedded = embedded;
+    this.#s3Port = s3Port;
+  }
+
+  // What the daemon reaches the fake S3 with, if its bucket is one: object_store's variables.
+  get #bucketEnv() {
+    return this.#s3Port === undefined
+      ? {}
+      : {
+          AWS_ENDPOINT_URL: `http://127.0.0.1:${this.#s3Port}`,
+          AWS_ALLOW_HTTP: 'true',
+          AWS_REGION: 'us-east-1',
+          AWS_ACCESS_KEY_ID: 'wdtest',
+          AWS_SECRET_ACCESS_KEY: 'wdtest-secret',
+        };
   }
 
   get vmSocket() {
@@ -336,6 +352,7 @@ export class CellsHost {
       ? {
           WORKERD_CLUSTER_CELLS_DAEMON_CONFIG: this.config,
           CLADEFS_MASTER_KEY: MASTER_KEY,
+          ...this.#bucketEnv,
           // The daemon's warnings and errors alone, as a separate cladefsd's go to the test's
           // output: its info, a line a cell's opening, would swamp the node's.
           CLADEFS_LOG_LEVEL: env.CLADEFS_LOG_LEVEL ?? 'warn',
@@ -361,13 +378,13 @@ export class CellsHost {
   static async start(
     root,
     i,
-    { memory = '256MiB', embedded = false, uploadInterval } = {}
+    { memory = '256MiB', embedded = false, uploadInterval, s3Port } = {}
   ) {
     // A socket's path is short (SUN_LEN): a directory of the system's own. The disk and WAL are
     // in `root`, the caller's, as the system's may be a tmpfs, which cladefs refuses (it reads and
     // writes its files bypassing the page cache).
     const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
-    const host = new CellsHost(dir, embedded);
+    const host = new CellsHost(dir, embedded, s3Port);
     const data = join(root, `cells${i}`);
     for (const sub of ['disk0', 'wal'])
       await mkdir(join(data, sub), { recursive: true });
@@ -382,7 +399,12 @@ export class CellsHost {
         `control_socket = "${host.controlSocket}"`,
         'token = 1',
         '[bucket]',
-        `url = "file://${join(root, 'cells-bucket')}/"`,
+        // The fake S3 at `s3Port`, if given (the cluster's own bucket server, which keeps its
+        // objects in memory), else a directory, which syncs each object it writes on the disk
+        // the cells and their WAL are on.
+        s3Port === undefined
+          ? `url = "file://${join(root, 'cells-bucket')}/"`
+          : `url = "s3://wdtest/cells${i}/"`,
         ...(uploadInterval === undefined
           ? []
           : [`upload_interval_secs = ${uploadInterval}`]),
@@ -401,7 +423,7 @@ export class CellsHost {
     if (embedded) return host;
     const child = spawn(env.CLUSTER_CELLS_CLADEFSD, ['--config', config], {
       stdio: ['ignore', 'inherit', 'inherit'],
-      env: { ...env, CLADEFS_MASTER_KEY: MASTER_KEY },
+      env: { ...env, CLADEFS_MASTER_KEY: MASTER_KEY, ...host.#bucketEnv },
     });
     host.#child = child;
     host.#exited = new Promise((resolve) => child.once('exit', resolve));
