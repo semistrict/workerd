@@ -293,6 +293,9 @@ export class ClusterNode {
 // Cells (`ClusterConfig.cells`): CLUSTER_CELLS_CLADEFSD and CLUSTER_CELLS_EXTENSION, the paths of a
 // cladefs daemon and of its build's SQLite extension (cladefs's `bazel run //tools/workerd:test`),
 // put a node's objects' databases in SQLite cells of a `CellsHost` beside it.
+// The bucket KMS's master key, every host's alike: tenants' keys in the bucket, wrapped by it.
+const MASTER_KEY = '5a'.repeat(32);
+
 export const CELLS =
   env.CLUSTER_CELLS_CLADEFSD !== undefined &&
   env.CLUSTER_CELLS_EXTENSION !== undefined;
@@ -301,9 +304,11 @@ export class CellsHost {
   #child = null;
   #exited = null;
   #dir;
+  #embedded;
 
-  constructor(dir) {
+  constructor(dir, embedded) {
     this.#dir = dir;
+    this.#embedded = embedded;
   }
 
   get vmSocket() {
@@ -314,33 +319,48 @@ export class CellsHost {
     return join(this.#dir, 'control.sock');
   }
 
-  // The environment a node beside this host joins its cells with.
+  // The environment a node beside this host joins its cells with: the host's daemon's sockets,
+  // or for an embedded host the configuration of the daemon the node embeds, with the master key
+  // its KMS wraps tenants' keys with.
   get env() {
+    const daemon = this.#embedded
+      ? {
+          WORKERD_CLUSTER_CELLS_DAEMON_CONFIG: this.config,
+          CLADEFS_MASTER_KEY: MASTER_KEY,
+        }
+      : { WORKERD_CLUSTER_CELLS_VM_SOCKET: this.vmSocket };
     return {
       WORKERD_CLUSTER_CELLS_EXTENSION: env.CLUSTER_CELLS_EXTENSION,
-      WORKERD_CLUSTER_CELLS_VM_SOCKET: this.vmSocket,
       WORKERD_CLUSTER_CELLS_CONTROL_SOCKET: this.controlSocket,
+      ...daemon,
     };
   }
 
+  // Its daemon's configuration.
+  get config() {
+    return join(this.#dir, 'cladefs.toml');
+  }
+
   // Starts host `i` of the cluster in `root`, once its control socket answers, its memory budget
-  // `memory` bytes (a size cladefs's config takes, as "256MiB").
-  static async start(root, i, { memory = '256MiB' } = {}) {
+  // `memory` bytes (a size cladefs's config takes, as "256MiB"). An `embedded` host starts no
+  // daemon: the node beside it embeds one, booted from its configuration (`daemonConfig`).
+  static async start(root, i, { memory = '256MiB', embedded = false } = {}) {
     // A socket's path is short (SUN_LEN): a directory of the system's own. The disk and WAL are
     // in `root`, the caller's, as the system's may be a tmpfs, which cladefs refuses (it reads and
     // writes its files bypassing the page cache).
     const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
-    const host = new CellsHost(dir);
+    const host = new CellsHost(dir, embedded);
     const data = join(root, `cells${i}`);
     for (const sub of ['disk0', 'wal'])
       await mkdir(join(data, sub), { recursive: true });
     await mkdir(join(root, 'cells-bucket'), { recursive: true });
-    const config = join(dir, 'cladefs.toml');
+    const config = host.config;
     await writeFile(
       config,
       [
         '[daemon]',
-        `vm_socket = "${host.vmSocket}"`,
+        // An embedded daemon serves no VM process: its cells open in the node's process.
+        ...(embedded ? [] : [`vm_socket = "${host.vmSocket}"`]),
         `control_socket = "${host.controlSocket}"`,
         'token = 1',
         '[bucket]',
@@ -357,10 +377,10 @@ export class CellsHost {
         '',
       ].join('\n')
     );
+    if (embedded) return host;
     const child = spawn(env.CLUSTER_CELLS_CLADEFSD, ['--config', config], {
       stdio: ['ignore', 'inherit', 'inherit'],
-      // The bucket KMS, every host's alike: tenants' keys in the bucket, wrapped by this one.
-      env: { ...env, CLADEFS_MASTER_KEY: '5a'.repeat(32) },
+      env: { ...env, CLADEFS_MASTER_KEY: MASTER_KEY },
     });
     host.#child = child;
     host.#exited = new Promise((resolve) => child.once('exit', resolve));
@@ -390,10 +410,11 @@ export class CellsHost {
   }
 
   async stop() {
-    if (this.#child === null) return;
-    this.#child.kill('SIGKILL');
-    await this.#exited;
-    this.#child = null;
+    if (this.#child !== null) {
+      this.#child.kill('SIGKILL');
+      await this.#exited;
+      this.#child = null;
+    }
     await rm(this.#dir, { recursive: true, force: true });
   }
 }

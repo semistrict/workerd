@@ -58,8 +58,8 @@ pub type Spawn = Rc<dyn Fn(LocalBoxFuture<'static, ()>)>;
 pub struct CellsSetup {
     /// `libsqlite_cladefs_ext.so`, which workerd's SQLite loaded.
     pub extension: PathBuf,
-    /// The daemon's VM socket of the cells' tenant.
-    pub vm_socket: PathBuf,
+    /// The daemon the cells are of.
+    pub daemon: CellsDaemon,
     /// The daemon's control socket.
     pub control_socket: PathBuf,
     pub tenant: u64,
@@ -74,6 +74,15 @@ pub struct CellsSetup {
     pub release_wait: std::time::Duration,
     /// Where the records of facets made and deleted from workerd's synchronous paths are written.
     pub spawn: Spawn,
+}
+
+/// The daemon an instance's cells are of.
+#[derive(Clone)]
+pub enum CellsDaemon {
+    /// A cladefsd of the host's, its VM socket of the cells' tenant (`ClusterCells.vmSocket`).
+    Host { vm_socket: PathBuf },
+    /// One workerd embeds, booted from this configuration (`ClusterCells.daemonConfig`).
+    Embedded { config: PathBuf },
 }
 
 /// Dormant objects this node keeps their cells held open for, to resume at once.
