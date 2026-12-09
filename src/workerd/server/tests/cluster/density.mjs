@@ -59,6 +59,17 @@ const options = Object.fromEntries(
   })
 );
 const known = [
+  'workload',
+  'hot-objects',
+  'hot-rate',
+  'warm-fraction',
+  'warm-period',
+  'cold-period',
+  'write-fraction',
+  'warmup-seconds',
+  'measure-seconds',
+  'slo-ms',
+  'max-inflight',
   'modes',
   'steps',
   'parallel',
@@ -90,6 +101,36 @@ const UPLOAD_INTERVAL =
   options['upload-interval'] === undefined
     ? undefined
     : Number(options['upload-interval']);
+// The workload: `density`, objects kept live, step by step (the default); or `traffic`, a
+// population of objects workerd evicts as it does by default (idle 10 s), served as an
+// application's are: a few hot objects taking many concurrent queries (`--hot-objects`, together
+// `--hot-rate` a second), a warm share of them a query every few seconds each (`--warm-fraction`,
+// `--warm-period`), the rest dormant, a query every few minutes each (`--cold-period`), which
+// reopens it; `--write-fraction` of the queries writes a row, the others read the newest. The
+// queries arrive at those rates whatever the answers take (an open loop, at most `--max-inflight`
+// in flight), so that a server falling behind shows as latency and shortfall, not as fewer
+// queries. Each step's population (`--steps`) is seeded, a row each, then served for
+// `--warmup-seconds`, then measured for `--measure-seconds`; a mode stops at the first whose warm
+// queries' p99 passes `--slo-ms`, or that fails a query in a thousand, or serves under 95% of what
+// was asked.
+const WORKLOAD = options.workload ?? 'density';
+assert(['density', 'traffic'].includes(WORKLOAD), `no workload ${WORKLOAD}`);
+const TRAFFIC = {
+  hotObjects: Number(options['hot-objects'] ?? 100),
+  hotRate: Number(options['hot-rate'] ?? 300),
+  warmFraction: Number(options['warm-fraction'] ?? 0.05),
+  warmPeriod: Number(options['warm-period'] ?? 5),
+  coldPeriod: Number(options['cold-period'] ?? 600),
+  writeFraction: Number(options['write-fraction'] ?? 0.2),
+  warmupSeconds: Number(options['warmup-seconds'] ?? 20),
+  measureSeconds: Number(options['measure-seconds'] ?? 60),
+  sloMs: Number(options['slo-ms'] ?? 200),
+  maxInflight: Number(options['max-inflight'] ?? 4096),
+};
+assert(
+  WORKLOAD !== 'traffic' || !MODES.includes('bare'),
+  'the traffic workload has no bare mode: its objects hold storage'
+);
 for (const mode of MODES) {
   assert(
     ['bare', 'local', 'cluster', 'cells', 'embedded'].includes(mode),
@@ -159,8 +200,8 @@ function percentile(sorted, p) {
     : sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
 }
 
-// Sends one request to each object `from..to` of `port`, `PARALLEL` at once.
-async function sweep(port, from, to) {
+// Sends one request to each object `from..to` of `port`, `PARALLEL` at once, with `query` added.
+async function sweep(port, from, to, query = '') {
   let next = from;
   const latencies = [];
   let failures = 0;
@@ -175,7 +216,7 @@ async function sweep(port, from, to) {
       const t0 = performance.now();
       try {
         const res = await fetch(
-          `http://127.0.0.1:${port}/?name=o${i}&bytes=${BYTES}`
+          `http://127.0.0.1:${port}/?name=o${i}&bytes=${BYTES}${query}`
         );
         const body = await res.text();
         if (!res.ok) fail(`o${i}: ${res.status} ${body.slice(0, 300)}`);
@@ -387,6 +428,249 @@ function table(results) {
     .join('\n');
 }
 
+// ---------------------------------------------------------------------------
+// The traffic workload (`--workload=traffic`, see its options).
+
+// Latency summary of `latencies` (ms, unsorted).
+function latencySummary(latencies) {
+  latencies.sort((a, b) => a - b);
+  return {
+    p50Ms: round(percentile(latencies, 0.5), 2),
+    p99Ms: round(percentile(latencies, 0.99), 2),
+    p999Ms: round(percentile(latencies, 0.999), 2),
+    maxMs: round(latencies.at(-1) ?? null, 2),
+  };
+}
+
+// Serves `population` objects (`o0`..) of `port` for `seconds`: the tiers' queries at their rates,
+// an open loop. What each tier was asked and answered, measured once `measureFrom` seconds have
+// passed; and the process samples `sampleAt` takes meanwhile.
+async function serveTraffic(port, population, seconds, measureFrom, sampleAt) {
+  const t = TRAFFIC;
+  const hot = Math.min(t.hotObjects, population);
+  const warm = Math.min(
+    Math.round(population * t.warmFraction),
+    population - hot
+  );
+  const cold = population - hot - warm;
+  const tiers = [
+    { name: 'hot', from: 0, count: hot, rate: hot > 0 ? t.hotRate : 0 },
+    { name: 'warm', from: hot, count: warm, rate: warm / t.warmPeriod },
+    { name: 'cold', from: hot + warm, count: cold, rate: cold / t.coldPeriod },
+  ].map((tier) => ({
+    ...tier,
+    due: 0,
+    asked: 0,
+    answered: 0,
+    failures: 0,
+    firstFailure: null,
+    dropped: 0,
+    latencies: [],
+  }));
+  let inflight = 0;
+  const pending = new Set();
+  const started = performance.now();
+  const measuring = () => (performance.now() - started) / 1000 >= measureFrom;
+  const ask = (tier) => {
+    const measured = measuring();
+    if (measured) tier.asked++;
+    if (inflight >= t.maxInflight) {
+      if (measured) tier.dropped++;
+      return;
+    }
+    const i = tier.from + Math.floor(Math.random() * tier.count);
+    const op = Math.random() < t.writeFraction ? 'write' : 'read';
+    const url = `http://127.0.0.1:${port}/?name=o${i}&evict=1&op=${op}&bytes=${BYTES}`;
+    const t0 = performance.now();
+    inflight++;
+    const done = (async () => {
+      let failure = null;
+      try {
+        const res = await fetch(url);
+        const body = await res.text();
+        if (!res.ok) failure = `o${i}: ${res.status} ${body.slice(0, 300)}`;
+      } catch (err) {
+        failure = `o${i}: ${err.cause ?? err}`;
+      }
+      inflight--;
+      if (!measured) return;
+      if (failure === null) {
+        tier.answered++;
+        tier.latencies.push(performance.now() - t0);
+      } else {
+        tier.failures++;
+        tier.firstFailure ??= failure;
+      }
+    })();
+    pending.add(done);
+    done.finally(() => pending.delete(done));
+  };
+  let samples = [];
+  let last = performance.now();
+  let nextSample = measureFrom;
+  while ((performance.now() - started) / 1000 < seconds) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const now = performance.now();
+    const dt = (now - last) / 1000;
+    last = now;
+    for (const tier of tiers) {
+      if (tier.count === 0) continue;
+      tier.due += tier.rate * dt;
+      while (tier.due >= 1) {
+        tier.due -= 1;
+        ask(tier);
+      }
+    }
+    const elapsed = (now - started) / 1000;
+    if (elapsed >= nextSample) {
+      nextSample += 10;
+      samples.push(await sampleAt());
+    }
+  }
+  await Promise.allSettled([...pending]);
+  const measured = seconds - measureFrom;
+  return {
+    tiers: Object.fromEntries(
+      tiers.map((tier) => [
+        tier.name,
+        {
+          objects: tier.count,
+          askedPerSecond: round(tier.asked / measured, 1),
+          answeredPerSecond: round(tier.answered / measured, 1),
+          failures: tier.failures,
+          firstFailure: tier.firstFailure,
+          dropped: tier.dropped,
+          ...latencySummary(tier.latencies),
+        },
+      ])
+    ),
+    samples,
+  };
+}
+
+async function runTraffic(mode, dir) {
+  const root = await mkdtemp(join(dir, `traffic-${mode}-`));
+  const run = await start(mode, root);
+  const steps = [];
+  let stopped = null;
+  try {
+    const first = await sweep(run.workerd.httpPort, 0, 1, '&evict=1');
+    if (first.failures > 0)
+      throw new Error(
+        `${mode}: the first object failed: ${first.firstFailure}`
+      );
+    const base = await sample(run);
+    let seeded = 1;
+    for (const population of STEPS) {
+      let seed, served;
+      try {
+        // Each new object made, a row written: its database exists, as an application's do.
+        seed = await sweep(
+          run.workerd.httpPort,
+          seeded,
+          population,
+          '&evict=1'
+        );
+        seeded = population;
+        served = await serveTraffic(
+          run.workerd.httpPort,
+          population,
+          TRAFFIC.warmupSeconds + TRAFFIC.measureSeconds,
+          TRAFFIC.warmupSeconds,
+          () => sample(run)
+        );
+      } catch (err) {
+        stopped = `at ${population} objects: ${err.stack ?? err}`;
+        console.log(
+          JSON.stringify({ workload: 'traffic', mode, population, stopped })
+        );
+        break;
+      }
+      // The last sample, steady: what the population costs held as the workload holds it.
+      const at = served.samples.at(-1) ?? (await sample(run));
+      const step = {
+        workload: 'traffic',
+        mode,
+        population,
+        seed,
+        tiers: served.tiers,
+        sample: at,
+        perObject: perObject(at, base, population - 1),
+        stderrTail: run.workerd.stderr.slice(-2000),
+      };
+      steps.push(step);
+      console.log(JSON.stringify(step));
+      const all = Object.values(served.tiers);
+      const asked = all.reduce((sum, tier) => sum + tier.askedPerSecond, 0);
+      const answered = all.reduce(
+        (sum, tier) => sum + tier.answeredPerSecond,
+        0
+      );
+      const failures = all.reduce((sum, tier) => sum + tier.failures, 0);
+      const measuredQueries = answered * TRAFFIC.measureSeconds + failures;
+      if (served.tiers.warm.p99Ms > TRAFFIC.sloMs) {
+        stopped = `warm p99 ${served.tiers.warm.p99Ms} ms past ${TRAFFIC.sloMs} ms`;
+      } else if (failures > measuredQueries / 1000) {
+        stopped = `${failures} queries failed: ${all.find((tier) => tier.firstFailure)?.firstFailure}`;
+      } else if (answered < asked * 0.95) {
+        stopped = `served ${round(answered, 1)} of ${round(asked, 1)} queries a second`;
+      }
+      step.passed = stopped === null;
+      if (stopped !== null) break;
+    }
+    return { mode, base, steps, stopped };
+  } finally {
+    await run.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+// The traffic workload's table: per mode, its largest population within the SLO, how its tiers
+// were served there, and what an object cost.
+function trafficTable(results) {
+  const rows = [
+    [
+      'mode',
+      'population',
+      'q/s',
+      'hot p99',
+      'warm p99',
+      'cold p99',
+      'KiB/obj (host)',
+      'workerd fds',
+      'stopped',
+    ],
+  ];
+  for (const { mode, steps, stopped } of results) {
+    const good = steps.filter((step) => step.passed).at(-1) ?? null;
+    if (good === null) {
+      rows.push([mode, '0', '', '', '', '', '', '', stopped ?? '']);
+      continue;
+    }
+    const q = Object.values(good.tiers).reduce(
+      (sum, tier) => sum + tier.answeredPerSecond,
+      0
+    );
+    rows.push([
+      mode,
+      String(good.population),
+      String(round(q, 1)),
+      String(good.tiers.hot.p99Ms),
+      String(good.tiers.warm.p99Ms),
+      String(good.tiers.cold.p99Ms),
+      String(good.perObject.hostKiB),
+      String(good.sample.workerd.fds),
+      stopped ?? 'reached the last step',
+    ]);
+  }
+  const widths = rows[0].map((_, c) =>
+    Math.max(...rows.map((r) => String(r[c]).length))
+  );
+  return rows
+    .map((r) => r.map((cell, c) => String(cell).padEnd(widths[c])).join('  '))
+    .join('\n');
+}
+
 const dir = options.dir ?? tmpdir();
 const report = {
   host: await host(),
@@ -398,6 +682,8 @@ const report = {
     STEP_SECONDS,
     CELLS_MEMORY,
     UPLOAD_INTERVAL,
+    WORKLOAD,
+    ...(WORKLOAD === 'traffic' ? { TRAFFIC } : {}),
   },
   results: [],
 };
@@ -405,7 +691,8 @@ console.log(JSON.stringify({ host: report.host }));
 for (const mode of MODES) {
   // A mode that fails to start says so, and the others still run.
   try {
-    report.results.push(await runMode(mode, dir));
+    const runs = WORKLOAD === 'traffic' ? runTraffic : runMode;
+    report.results.push(await runs(mode, dir));
   } catch (err) {
     console.log(JSON.stringify({ mode, failed: String(err.stack ?? err) }));
     report.results.push({ mode, steps: [], stopped: `failed: ${err}` });
@@ -413,4 +700,6 @@ for (const mode of MODES) {
 }
 if (options.out !== undefined)
   await writeFile(options.out, JSON.stringify(report, null, 2));
-console.log(`\n${table(report.results)}`);
+console.log(
+  `\n${(WORKLOAD === 'traffic' ? trafficTable : table)(report.results)}`
+);
