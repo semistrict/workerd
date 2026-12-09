@@ -319,6 +319,8 @@ async function runMode(mode, dir) {
         warm,
         sample: at,
         perObject: perObject(at, base, objects - 1),
+        // What workerd last said, its embedded daemon's warnings among it.
+        stderrTail: run.workerd.stderr.slice(-2000),
       };
       steps.push(step);
       console.log(JSON.stringify(step));
