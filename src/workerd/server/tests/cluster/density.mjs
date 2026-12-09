@@ -136,6 +136,8 @@ async function host() {
     memTotalKiB: totalKiB,
     nofile: { soft: nofile[1], hard: nofile[2] },
     kernel: (await readFile('/proc/sys/kernel/osrelease', 'utf8')).trim(),
+    // A process's mappings at most: workerd's default maps a WAL index per open database.
+    maxMapCount: Number(await readFile('/proc/sys/vm/max_map_count', 'utf8')),
   };
 }
 
@@ -292,6 +294,7 @@ async function runMode(mode, dir) {
       } catch (err) {
         // A process gone (its /proc entry with it), or its port: the mode ends here.
         stopped = `at ${objects} objects: ${err.stack ?? err}`;
+        console.log(JSON.stringify({ mode, objects, cold, warm, stopped }));
         break;
       }
       const step = {
