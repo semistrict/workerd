@@ -22,7 +22,7 @@
 //
 //   bazel run //src/workerd/server/tests/cluster:density -- [--modes=bare,local,cluster,cells]
 //     [--steps=1000,2000,5000,...] [--parallel=128] [--bytes=100] [--step-seconds=600]
-//     [--cells-memory=4GiB] [--dir=DIR] [--out=FILE]
+//     [--cells-memory=4GiB] [--upload-interval=SECS] [--dir=DIR] [--out=FILE]
 //
 // cladefs runs it as `bazel run //tools/workerd:density`, with its daemon and extension. `--dir`
 // holds the instances' disks, the default the system's temporary directory; cells refuse a tmpfs.
@@ -65,6 +65,7 @@ const known = [
   'bytes',
   'step-seconds',
   'cells-memory',
+  'upload-interval',
   'dir',
   'out',
 ];
@@ -83,6 +84,12 @@ const PARALLEL = Number(options.parallel ?? 128);
 const BYTES = Number(options.bytes ?? 100);
 const STEP_SECONDS = Number(options['step-seconds'] ?? 600);
 const CELLS_MEMORY = options['cells-memory'] ?? '4GiB';
+// How long a cell's commits wait at most for their upload: cladefs's default (1 s) unless given. A
+// cell on the host's WAL is durable before it is uploaded.
+const UPLOAD_INTERVAL =
+  options['upload-interval'] === undefined
+    ? undefined
+    : Number(options['upload-interval']);
 for (const mode of MODES) {
   assert(
     ['bare', 'local', 'cluster', 'cells', 'embedded'].includes(mode),
@@ -227,6 +234,7 @@ async function start(mode, root) {
     ? await CellsHost.start(root, 0, {
         memory: CELLS_MEMORY,
         embedded: mode === 'embedded',
+        uploadInterval: UPLOAD_INTERVAL,
       })
     : null;
   const workerd = new ClusterNode({
@@ -380,7 +388,15 @@ function table(results) {
 const dir = options.dir ?? tmpdir();
 const report = {
   host: await host(),
-  options: { MODES, STEPS, PARALLEL, BYTES, STEP_SECONDS, CELLS_MEMORY },
+  options: {
+    MODES,
+    STEPS,
+    PARALLEL,
+    BYTES,
+    STEP_SECONDS,
+    CELLS_MEMORY,
+    UPLOAD_INTERVAL,
+  },
   results: [],
 };
 console.log(JSON.stringify({ host: report.host }));
