@@ -60,6 +60,7 @@ const options = Object.fromEntries(
 );
 const known = [
   'workload',
+  'idle-seconds',
   'hot-objects',
   'hot-rate',
   'warm-fraction',
@@ -113,8 +114,16 @@ const UPLOAD_INTERVAL =
 // `--warmup-seconds`, then measured for `--measure-seconds`; a mode stops at the first whose warm
 // queries' p99 passes `--slo-ms`, or that fails a query in a thousand, or serves under 95% of what
 // was asked.
+// Or `reopen`: each step's population of evicting objects seeded, then left idle
+// (`--idle-seconds`, 90 by default: workerd evicts an object idle 10 s and drops its container 70 s
+// after), so that every one is closed, then each read once, `--parallel` at once: how fast dormant
+// objects open again, the path most of an application's requests take.
 const WORKLOAD = options.workload ?? 'density';
-assert(['density', 'traffic'].includes(WORKLOAD), `no workload ${WORKLOAD}`);
+assert(
+  ['density', 'traffic', 'reopen'].includes(WORKLOAD),
+  `no workload ${WORKLOAD}`
+);
+const IDLE_SECONDS = Number(options['idle-seconds'] ?? 90);
 const TRAFFIC = {
   hotObjects: Number(options['hot-objects'] ?? 100),
   hotRate: Number(options['hot-rate'] ?? 300),
@@ -128,7 +137,7 @@ const TRAFFIC = {
   maxInflight: Number(options['max-inflight'] ?? 4096),
 };
 assert(
-  WORKLOAD !== 'traffic' || !MODES.includes('bare'),
+  WORKLOAD === 'density' || !MODES.includes('bare'),
   'the traffic workload has no bare mode: its objects hold storage'
 );
 for (const mode of MODES) {
@@ -625,6 +634,106 @@ async function runTraffic(mode, dir) {
   }
 }
 
+// The reopen workload (`--workload=reopen`): per step, its population seeded, left idle until
+// every object is closed, then each reopened by a read.
+async function runReopen(mode, dir) {
+  const root = await mkdtemp(join(dir, `reopen-${mode}-`));
+  const run = await start(mode, root);
+  const steps = [];
+  let stopped = null;
+  try {
+    const base = await sample(run);
+    let seeded = 0;
+    for (const population of STEPS) {
+      let seed, reopen, idle, after;
+      try {
+        seed = await sweep(
+          run.workerd.httpPort,
+          seeded,
+          population,
+          '&evict=1'
+        );
+        seeded = population;
+        await new Promise((resolve) =>
+          setTimeout(resolve, IDLE_SECONDS * 1000)
+        );
+        idle = await sample(run);
+        reopen = await sweep(
+          run.workerd.httpPort,
+          0,
+          population,
+          '&evict=1&op=read'
+        );
+        after = await sample(run);
+      } catch (err) {
+        stopped = `at ${population} objects: ${err.stack ?? err}`;
+        console.log(
+          JSON.stringify({ workload: 'reopen', mode, population, stopped })
+        );
+        break;
+      }
+      const step = {
+        workload: 'reopen',
+        mode,
+        population,
+        seed,
+        reopen,
+        // What the population costs closed, and open again.
+        idle,
+        idlePerObject: perObject(idle, base, population),
+        sample: after,
+        perObject: perObject(after, base, population),
+        stderrTail: run.workerd.stderr.slice(-2000),
+      };
+      steps.push(step);
+      console.log(JSON.stringify(step));
+      if (seed.failures + reopen.failures > 0) {
+        stopped = `${seed.failures + reopen.failures} requests failed: ${seed.firstFailure ?? reopen.firstFailure}`;
+        break;
+      }
+    }
+    return { mode, base, steps, stopped };
+  } finally {
+    await run.stop();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+function reopenTable(results) {
+  const rows = [
+    [
+      'mode',
+      'population',
+      'reopen/s',
+      'p50 ms',
+      'p99 ms',
+      'KiB/obj idle',
+      'KiB/obj open',
+      'stopped',
+    ],
+  ];
+  for (const { mode, steps, stopped } of results) {
+    for (const step of steps) {
+      rows.push([
+        mode,
+        String(step.population),
+        String(step.reopen.perSecond),
+        String(step.reopen.p50Ms),
+        String(step.reopen.p99Ms),
+        String(step.idlePerObject.hostKiB),
+        String(step.perObject.hostKiB),
+        step === steps.at(-1) ? (stopped ?? 'reached the last step') : '',
+      ]);
+    }
+  }
+  const widths = rows[0].map((_, c) =>
+    Math.max(...rows.map((r) => String(r[c]).length))
+  );
+  return rows
+    .map((r) => r.map((cell, c) => String(cell).padEnd(widths[c])).join('  '))
+    .join('\n');
+}
+
 // The traffic workload's table: per mode, its largest population within the SLO, how its tiers
 // were served there, and what an object cost.
 function trafficTable(results) {
@@ -684,6 +793,7 @@ const report = {
     UPLOAD_INTERVAL,
     WORKLOAD,
     ...(WORKLOAD === 'traffic' ? { TRAFFIC } : {}),
+    ...(WORKLOAD === 'reopen' ? { IDLE_SECONDS } : {}),
   },
   results: [],
 };
@@ -691,7 +801,9 @@ console.log(JSON.stringify({ host: report.host }));
 for (const mode of MODES) {
   // A mode that fails to start says so, and the others still run.
   try {
-    const runs = WORKLOAD === 'traffic' ? runTraffic : runMode;
+    const runs = { density: runMode, traffic: runTraffic, reopen: runReopen }[
+      WORKLOAD
+    ];
     report.results.push(await runs(mode, dir));
   } catch (err) {
     console.log(JSON.stringify({ mode, failed: String(err.stack ?? err) }));
@@ -701,5 +813,5 @@ for (const mode of MODES) {
 if (options.out !== undefined)
   await writeFile(options.out, JSON.stringify(report, null, 2));
 console.log(
-  `\n${(WORKLOAD === 'traffic' ? trafficTable : table)(report.results)}`
+  `\n${{ density: table, traffic: trafficTable, reopen: reopenTable }[WORKLOAD](report.results)}`
 );
