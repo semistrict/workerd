@@ -103,6 +103,15 @@ export class ClusterNode {
     return this.#stderrBuffer;
   }
 
+  // What of `output` a node keeps: all of a verbose one's, which a test reads; the last MiB of a
+  // quiet one's, which a benchmark runs for hours, its end said if it exits.
+  #kept(output) {
+    const most = 1 << 20;
+    return this.#verbose || output.length <= 2 * most
+      ? output
+      : output.slice(-most);
+  }
+
   // The node's process ID.
   get pid() {
     assert(this.#child !== null, 'node not started');
@@ -168,13 +177,13 @@ export class ClusterNode {
 
     child.stdout.on('data', (data) => {
       const chunk = data.toString('utf8');
-      this.#stdoutBuffer += chunk;
+      this.#stdoutBuffer = this.#kept(this.#stdoutBuffer + chunk);
       if (this.#verbose) process.stdout.write(`[${this.#nodeId}] ${chunk}`);
     });
 
     child.stderr.on('data', (data) => {
       const chunk = data.toString('utf8');
-      this.#stderrBuffer += chunk;
+      this.#stderrBuffer = this.#kept(this.#stderrBuffer + chunk);
       for (const check of this.#stderrWaiters) check();
       // Mirror to our own stderr so test output remains useful.
       if (this.#verbose) process.stderr.write(`[${this.#nodeId}] ${chunk}`);
@@ -327,6 +336,9 @@ export class CellsHost {
       ? {
           WORKERD_CLUSTER_CELLS_DAEMON_CONFIG: this.config,
           CLADEFS_MASTER_KEY: MASTER_KEY,
+          // The daemon's warnings and errors alone, as a separate cladefsd's go to the test's
+          // output: its info, a line a cell's opening, would swamp the node's.
+          CLADEFS_LOG_LEVEL: env.CLADEFS_LOG_LEVEL ?? 'warn',
         }
       : { WORKERD_CLUSTER_CELLS_VM_SOCKET: this.vmSocket };
     return {
