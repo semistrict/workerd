@@ -2,9 +2,10 @@
 # Licensed under the Apache 2.0 license found in the LICENSE file or at:
 #     https://opensource.org/licenses/Apache-2.0
 
-# The density benchmark's configs (density.mjs): one Durable Object class, Cell, whose objects stay
-# in memory once started (`preventEviction`), so that a benchmark's count of objects is how many are
-# live at once.
+# The density benchmark's configs (density.mjs): a Durable Object class, Cell, whose objects stay in
+# memory once started (`preventEviction`), so that a density sweep's count of objects is how many
+# are live at once; and the same class evicted as workerd evicts by default, EvictingCell, for the
+# traffic workload's objects, which come and go.
 
 using Workerd = import "/workerd/workerd.capnp";
 
@@ -72,9 +73,12 @@ const services :List(Workerd.Service) = [
       compatibilityDate = "2026-01-01",
       bindings = [
         ( name = "CELL", durableObjectNamespace = "Cell" ),
+        ( name = "EVICTING", durableObjectNamespace = "EvictingCell" ),
       ],
       durableObjectNamespaces = [
         ( className = "Cell", uniqueKey = "density", enableSql = true, preventEviction = true ),
+        # Evicted as workerd evicts by default: idle 10 s (a workload's `evict=1`).
+        ( className = "EvictingCell", uniqueKey = "density-evicting", enableSql = true ),
       ],
       durableObjectStorage = ( localDisk = "local" ),
     )
