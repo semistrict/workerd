@@ -1655,13 +1655,20 @@ impl ActorContainer {
     /// Closes a clustered actor's database and takes its leadership for the caller to give up,
     /// so nothing writes behind the next leader.
     fn release(&self, actor: Option<&KjOwn<ffi::ActorHandle>>) -> Option<Led> {
-        if let Some(actor) = actor
-            && self
-                .namespace
-                .upgrade()
-                .is_some_and(|ns| ns.cluster().is_some())
+        if let Some(ns) = self.namespace.upgrade()
+            && ns.cluster().is_some()
         {
-            ffi::actor_close_storage(actor);
+            if let Some(actor) = actor {
+                ffi::actor_close_storage(actor);
+            }
+            // On cells, close every SQLite connection of this object (root and facets, including
+            // any already-evicted instance whose JS wrapper V8 has not yet collected) before its
+            // leadership is dropped, so releasing the daemon hold actually closes the cell.
+            if self.is_root()
+                && let Ok(storage) = ns.storage()
+            {
+                ffi::actor_storage_close_cells(storage, &self.key);
+            }
         }
         self.led.borrow_mut().take()
     }
@@ -1933,6 +1940,16 @@ impl ActorContainer {
             }
             if !ffi::actor_shutdown(actor, reason, lock.into())? {
                 return Ok(false);
+            }
+            // Close the evicted actor's SQLite connection now rather than waiting for V8 GC to
+            // collect its wrapper: on cells, an unclosed connection keeps the daemon cell open past
+            // `Cells::let_go`, which causes `PlaceCell` on a later reopen to fail with `EBUSY`.
+            if self
+                .namespace
+                .upgrade()
+                .is_some_and(|ns| ns.cluster().is_some())
+            {
+                ffi::actor_close_storage(actor);
             }
         }
         self.cancel_on_broken();

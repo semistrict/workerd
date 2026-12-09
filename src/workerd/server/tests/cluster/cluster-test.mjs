@@ -2203,6 +2203,63 @@ test('cluster: a DO reopened where it was closed resumes its epoch', async () =>
   });
 });
 
+test('cluster: an idle-evicted DO pushed past the dormant cap reopens at the next epoch', async () => {
+  await withCluster(
+    1,
+    async ({ nodes, bucket }) => {
+      const [node] = nodes;
+      // Write both root storage and a facet on `first`, then idle-evict it (closing the actor
+      // while leaving its container in the map, as IDLE_SHUTDOWN_DELAY does) and abort all
+      // containers (dropping the container with self.actor == None, as CONTAINER_EXPIRATION does).
+      const before = await fetchJson(node.httpPort, '/increment?name=first');
+      assert.strictEqual(before.status, 200, JSON.stringify(before.body));
+      assert.strictEqual(before.body.count, 1);
+      const id = before.body.id;
+      const facetBefore = await facetAdd(node.httpPort, 'first', 'sub');
+      assert.strictEqual(facetBefore.count, 1);
+
+      const evicted = await fetchJson(node.httpPort, '/evict?name=first');
+      assert.strictEqual(evicted.status, 200, JSON.stringify(evicted.body));
+      const aborted = await fetchJson(node.httpPort, '/abort-all');
+      assert.strictEqual(aborted.status, 200, JSON.stringify(aborted.body));
+
+      // Push `first` out of the dormant cache (capped at 1) by evicting `second` and `third`.
+      for (const name of ['second', 'third']) {
+        const res = await fetchJson(node.httpPort, `/increment?name=${name}`);
+        assert.strictEqual(res.status, 200, JSON.stringify(res.body));
+        const ev = await fetchJson(node.httpPort, `/evict?name=${name}`);
+        assert.strictEqual(ev.status, 200, JSON.stringify(ev.body));
+        const ab = await fetchJson(node.httpPort, '/abort-all');
+        assert.strictEqual(ab.status, 200, JSON.stringify(ab.body));
+      }
+      // Give the detached evictions a moment to drop `first` from `dormant` and release its cells.
+      await sleep(500);
+
+      // Reopening `first` (and its facet) must advance its epoch and place its cells cleanly
+      // without hitting EBUSY from unclosed SQLite handles.
+      const after = await fetchJson(node.httpPort, '/increment?name=first');
+      assert.strictEqual(after.status, 200, JSON.stringify(after.body));
+      assert.strictEqual(after.body.count, 2, JSON.stringify(after.body));
+      const facetAfter = await facetAdd(node.httpPort, 'first', 'sub');
+      assert.strictEqual(facetAfter.count, 2);
+
+      if (CELLS) {
+        const record = JSON.parse(
+          await bucket.get(`${objectPrefix(id)}/leader.json`)
+        );
+        assert.strictEqual(
+          record.epoch,
+          2,
+          `expected epoch 2 after dormant eviction: ${JSON.stringify(record)}`
+        );
+      }
+    },
+    {
+      nodeEnv: async () => ({ WORKERD_CLUSTER_CELLS_DORMANT_MAX: '1' }),
+    }
+  );
+});
+
 test('cluster: storing and loading a stub claims nothing', async () => {
   await withCluster(2, async ({ nodes, bucket }) => {
     // DO "holder" (on whichever node claims it) stores a stub to DO "lazy" and

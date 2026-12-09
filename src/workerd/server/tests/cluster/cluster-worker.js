@@ -171,6 +171,22 @@ export default {
       await scheduler.wait(Number(delay));
     }
 
+    if (url.pathname === '/abort-all') {
+      const { default: unsafe } = await import('workerd:unsafe');
+      await unsafe.abortAllDurableObjects();
+      return Response.json({ aborted: true });
+    }
+
+    if (url.pathname === '/evict') {
+      const { default: unsafe } = await import('workerd:unsafe');
+      try {
+        await unsafe.evict(stub);
+        return Response.json({ evicted: true });
+      } catch (err) {
+        return Response.json({ error: String(err) }, { status: 500 });
+      }
+    }
+
     if (url.pathname === '/rpc-identity') {
       try {
         return Response.json(await stub.identity());
