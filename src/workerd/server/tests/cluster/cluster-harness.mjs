@@ -1,0 +1,397 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+//     https://opensource.org/licenses/Apache-2.0
+//
+// The processes the cluster tests (cluster-test.mjs) and the density benchmark (density.mjs) start:
+// a workerd instance (`ClusterNode`), and with cells a cladefs daemon beside it (`CellsHost`).
+
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { connect } from 'node:net';
+import { join } from 'node:path';
+import { env } from 'node:process';
+import assert from 'node:assert';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+// The fd a node announces its ports on (`--control-fd`).
+const CONTROL_FD = 3;
+
+// A minimal harness specialized for the cluster test. Unlike server-harness.mjs
+// it:
+//   - allows overriding bindings via process environment (NODE_ID),
+//   - points each instance at the fake S3 and at a disk of its own,
+//   - supports SIGKILL in addition to SIGTERM for the takeover test.
+export class ClusterNode {
+  #binary;
+  #config;
+  #localPath;
+  #s3Port;
+  #nodeId;
+  #child = null;
+  #httpPort = null;
+  #clusterPort = null;
+  #closed = null;
+  #stdoutBuffer = '';
+  #stderrBuffer = '';
+  #stderrWaiters = new Set();
+  #extraArgs;
+  #disk;
+  #configName;
+  #env;
+  #compiled;
+  #verbose;
+
+  // `localPath` is the directory of the config's disk service `disk`, or with
+  // a `disk` of null its `--data-dir`, as for a wrangler config. `env`
+  // adds to the process's environment, or with `undefined` removes from it. A
+  // `configName` of null names no constant, as for a wrangler config. A node not `verbose` logs
+  // only warnings and errors, and its output is kept but not mirrored, as a benchmark's.
+  constructor({
+    binary,
+    config,
+    configName,
+    localPath,
+    disk = 'local',
+    s3Port,
+    nodeId,
+    extraArgs = [],
+    env = {},
+    compiled = false,
+    verbose = true,
+  }) {
+    this.#verbose = verbose;
+    this.#extraArgs = extraArgs;
+    this.#env = env;
+    this.#compiled = compiled;
+    this.#disk = disk;
+    this.#configName = configName;
+    this.#binary = binary;
+    this.#config = config;
+    this.#localPath = localPath;
+    this.#s3Port = s3Port;
+    this.#nodeId = nodeId;
+  }
+
+  get localPath() {
+    return this.#localPath;
+  }
+
+  get nodeId() {
+    return this.#nodeId;
+  }
+
+  get httpPort() {
+    assert(this.#httpPort !== null, 'node not started');
+    return this.#httpPort;
+  }
+
+  // The port the node's cluster peer port is bound to.
+  get clusterPort() {
+    assert(this.#clusterPort !== null, 'node has no cluster port');
+    return this.#clusterPort;
+  }
+
+  // Returns the contents of the node's stdout observed so far: its log under
+  // structured logging.
+  get stdout() {
+    return this.#stdoutBuffer;
+  }
+
+  // Returns the contents of the node's stderr observed so far.
+  get stderr() {
+    return this.#stderrBuffer;
+  }
+
+  // The node's process ID.
+  get pid() {
+    assert(this.#child !== null, 'node not started');
+    return this.#child.pid;
+  }
+
+  // Resolves once the node's stderr matches `re`, checked as it arrives.
+  waitForStderr(re, ms) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#stderrWaiters.delete(check);
+        reject(new Error(`${this.#nodeId}: no ${re} within ${ms} ms`));
+      }, ms).unref();
+      const check = () => {
+        if (!re.test(this.#stderrBuffer)) return;
+        clearTimeout(timer);
+        this.#stderrWaiters.delete(check);
+        resolve();
+      };
+      this.#stderrWaiters.add(check);
+      check();
+    });
+  }
+
+  async start() {
+    assert.strictEqual(this.#child, null);
+
+    // A binary from `workerd compile` takes no command and no config.
+    const config = [
+      'serve',
+      this.#config,
+      ...(this.#configName == null ? [] : [this.#configName]),
+    ];
+    const args = [
+      ...(this.#compiled ? [] : config),
+      '--experimental',
+      ...(this.#verbose ? ['--verbose'] : []),
+      `--control-fd=${CONTROL_FD}`,
+      `--socket-addr=http=127.0.0.1:0`,
+    ];
+    if (this.#localPath !== undefined) {
+      args.push(
+        this.#disk === null
+          ? `--data-dir=${this.#localPath}`
+          : `--directory-path=${this.#disk}=${this.#localPath}`
+      );
+    }
+    args.push(...this.#extraArgs);
+
+    const child = spawn(this.#binary, args, {
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+      env: {
+        ...env,
+        // Drop the runtime on exit, joining its threads, which TSan reports
+        // as leaked otherwise.
+        KJ_CLEAN_SHUTDOWN: '1',
+        NODE_ID: this.#nodeId,
+        AWS_ENDPOINT_URL: `http://127.0.0.1:${this.#s3Port}`,
+        ...this.#env,
+      },
+    });
+    this.#child = child;
+
+    child.stdout.on('data', (data) => {
+      const chunk = data.toString('utf8');
+      this.#stdoutBuffer += chunk;
+      if (this.#verbose) process.stdout.write(`[${this.#nodeId}] ${chunk}`);
+    });
+
+    child.stderr.on('data', (data) => {
+      const chunk = data.toString('utf8');
+      this.#stderrBuffer += chunk;
+      for (const check of this.#stderrWaiters) check();
+      // Mirror to our own stderr so test output remains useful.
+      if (this.#verbose) process.stderr.write(`[${this.#nodeId}] ${chunk}`);
+    });
+
+    // Watch the control fd for the assigned ports. The cluster port's event,
+    // if any, comes before the sockets'.
+    const portPromise = new Promise((resolve, reject) => {
+      let buffer = '';
+      const onData = (data) => {
+        buffer += data.toString('utf8');
+        let nl;
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line);
+            if (parsed.event === 'listen-cluster') {
+              this.#clusterPort = parsed.port;
+            }
+            if (parsed.event === 'listen' && parsed.socket === 'http') {
+              child.stdio[CONTROL_FD].off('data', onData);
+              resolve(parsed.port);
+              return;
+            }
+          } catch (err) {
+            reject(
+              new Error(
+                `Failed to parse control message from node ${this.#nodeId}: ${line}`
+              )
+            );
+            return;
+          }
+        }
+      };
+      child.stdio[CONTROL_FD].on('data', onData);
+      child.once('error', reject);
+      child.once('exit', (code, signal) => {
+        if (this.#httpPort === null) {
+          reject(
+            new Error(
+              `Node ${this.#nodeId} exited before listening (code=${code}, signal=${signal})`
+            )
+          );
+        }
+      });
+    });
+
+    this.#closed = new Promise((resolve) => {
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    // Said, so that a node that died is told from one that refused.
+    child.once('exit', (code, signal) => {
+      process.stderr.write(
+        `[${this.#nodeId}] exited: code=${code} signal=${signal}\n`
+      );
+    });
+
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve).once('error', reject);
+    });
+
+    this.#httpPort = await portPromise;
+  }
+
+  // How the node's process ends by itself, within `timeoutMs`. A node still
+  // running then is killed, and this fails.
+  async exited({ timeoutMs }) {
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs, null);
+    });
+    const result = await Promise.race([this.#closed, late]);
+    clearTimeout(timer);
+    if (result === null) {
+      await this.stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+      assert.fail(`Node ${this.#nodeId} did not exit in ${timeoutMs} ms`);
+    }
+    this.#child = null;
+    this.#httpPort = null;
+    this.#clusterPort = null;
+    return result;
+  }
+
+  // Sends the node `signal` without waiting for it to exit.
+  signal(signal) {
+    assert(this.#child !== null, 'node not started');
+    this.#child.kill(signal);
+  }
+
+  async stop({ signal = 'SIGTERM', timeoutMs = 10_000 } = {}) {
+    if (this.#child === null) return null;
+    const child = this.#child;
+    this.#child = null;
+    child.kill(signal);
+
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch (_) {
+        // process may already be gone.
+      }
+    }, timeoutMs);
+
+    const result = await this.#closed;
+    clearTimeout(killTimer);
+    this.#httpPort = null;
+    this.#clusterPort = null;
+    return result;
+  }
+}
+
+// Cells (`ClusterConfig.cells`): CLUSTER_CELLS_CLADEFSD and CLUSTER_CELLS_EXTENSION, the paths of a
+// cladefs daemon and of its build's SQLite extension (cladefs's `bazel run //tools/workerd:test`),
+// put a node's objects' databases in SQLite cells of a `CellsHost` beside it.
+export const CELLS =
+  env.CLUSTER_CELLS_CLADEFSD !== undefined &&
+  env.CLUSTER_CELLS_EXTENSION !== undefined;
+
+export class CellsHost {
+  #child = null;
+  #exited = null;
+  #dir;
+
+  constructor(dir) {
+    this.#dir = dir;
+  }
+
+  get vmSocket() {
+    return join(this.#dir, 'vm.sock');
+  }
+
+  get controlSocket() {
+    return join(this.#dir, 'control.sock');
+  }
+
+  // The environment a node beside this host joins its cells with.
+  get env() {
+    return {
+      WORKERD_CLUSTER_CELLS_EXTENSION: env.CLUSTER_CELLS_EXTENSION,
+      WORKERD_CLUSTER_CELLS_VM_SOCKET: this.vmSocket,
+      WORKERD_CLUSTER_CELLS_CONTROL_SOCKET: this.controlSocket,
+    };
+  }
+
+  // Starts host `i` of the cluster in `root`, once its control socket answers, its memory budget
+  // `memory` bytes (a size cladefs's config takes, as "256MiB").
+  static async start(root, i, { memory = '256MiB' } = {}) {
+    // A socket's path is short (SUN_LEN): a directory of the system's own. The disk and WAL are
+    // in `root`, the caller's, as the system's may be a tmpfs, which cladefs refuses (it reads and
+    // writes its files bypassing the page cache).
+    const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
+    const host = new CellsHost(dir);
+    const data = join(root, `cells${i}`);
+    for (const sub of ['disk0', 'wal'])
+      await mkdir(join(data, sub), { recursive: true });
+    await mkdir(join(root, 'cells-bucket'), { recursive: true });
+    const config = join(dir, 'cladefs.toml');
+    await writeFile(
+      config,
+      [
+        '[daemon]',
+        `vm_socket = "${host.vmSocket}"`,
+        `control_socket = "${host.controlSocket}"`,
+        'token = 1',
+        '[bucket]',
+        `url = "file://${join(root, 'cells-bucket')}/"`,
+        // A fixed memory budget, as a test host's: the governor, which sizes one, needs the
+        // host's cgroup v2 and capabilities a test's sandbox has none of.
+        '[memory]',
+        `bytes = "${memory}"`,
+        '[wal]',
+        `dir = "${join(data, 'wal')}"`,
+        '[[disks]]',
+        'id = "disk0"',
+        `path = "${join(data, 'disk0')}"`,
+        '',
+      ].join('\n')
+    );
+    const child = spawn(env.CLUSTER_CELLS_CLADEFSD, ['--config', config], {
+      stdio: ['ignore', 'inherit', 'inherit'],
+      // The bucket KMS, every host's alike: tenants' keys in the bucket, wrapped by this one.
+      env: { ...env, CLADEFS_MASTER_KEY: '5a'.repeat(32) },
+    });
+    host.#child = child;
+    host.#exited = new Promise((resolve) => child.once('exit', resolve));
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      if (child.exitCode !== null) {
+        throw new Error(`cladefsd of host ${i} exited (${child.exitCode})`);
+      }
+      const answered = await new Promise((resolve) => {
+        const socket = connect(host.controlSocket);
+        socket.once('connect', () => (socket.destroy(), resolve(true)));
+        socket.once('error', () => resolve(false));
+      });
+      if (answered) return host;
+      if (Date.now() > deadline) {
+        child.kill('SIGKILL');
+        throw new Error(`cladefsd of host ${i} did not listen within 30 s`);
+      }
+      await sleep(50);
+    }
+  }
+
+  // The daemon's process ID.
+  get pid() {
+    assert(this.#child !== null, 'host not started');
+    return this.#child.pid;
+  }
+
+  async stop() {
+    if (this.#child === null) return;
+    this.#child.kill('SIGKILL');
+    await this.#exited;
+    this.#child = null;
+    await rm(this.#dir, { recursive: true, force: true });
+  }
+}

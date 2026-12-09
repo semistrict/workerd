@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Cloudflare, Inc.
+# Licensed under the Apache 2.0 license found in the LICENSE file or at:
+#     https://opensource.org/licenses/Apache-2.0
+
+# The density benchmark's configs (density.mjs): one Durable Object class, Cell, whose objects stay
+# in memory once started (`preventEviction`), so that a benchmark's count of objects is how many are
+# live at once.
+
+using Workerd = import "/workerd/workerd.capnp";
+
+# workerd's default: each object's database a SQLite file on the instance's disk.
+const local :Workerd.Config = (
+  services = .services,
+  sockets = .sockets,
+);
+
+# One instance of a cluster on a fake S3 (fake-s3.mjs, at AWS_ENDPOINT_URL): its objects'
+# databases are files on its disk under the cluster's log, or, with cells from the environment
+# (WORKERD_CLUSTER_CELLS_*), SQLite cells of the cladefs daemon beside it.
+const cluster :Workerd.Config = (
+  services = .services,
+  sockets = .sockets,
+  cluster = (
+    bucket = "s3://wdtest/cluster",
+    bucketOptions = [
+      "aws_region=us-east-1",
+      "aws_access_key_id=wdtest",
+      "aws_secret_access_key=wdtest-secret",
+    ],
+    address = "127.0.0.1:0",
+    key = "test-cluster-shared-secret-of-32-bytes",
+  ),
+);
+
+const services :List(Workerd.Service) = [
+  ( name = "local",
+    disk = (
+      writable = true,
+      allowDotfiles = true,
+    )
+  ),
+  ( name = "main",
+    worker = (
+      modules = [
+        ( name = "density-worker.js", esModule = embed "density-worker.js" ),
+      ],
+      compatibilityDate = "2026-01-01",
+      bindings = [
+        ( name = "CELL", durableObjectNamespace = "Cell" ),
+      ],
+      durableObjectNamespaces = [
+        ( className = "Cell", uniqueKey = "density", enableSql = true, preventEviction = true ),
+      ],
+      durableObjectStorage = ( localDisk = "local" ),
+    )
+  ),
+];
+
+const sockets :List(Workerd.Socket) = [
+  ( name = "http", address = "*:0", http = (), service = "main" ),
+];

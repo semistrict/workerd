@@ -1,3 +1,4 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary")
 load("//:build/wd_js_test.bzl", "wd_js_test")
 
 # One suite, split by test name: cluster-test, and cluster-cron-test, whose
@@ -14,6 +15,7 @@ load("//:build/wd_js_test.bzl", "wd_js_test")
         ":cluster-broken-deployments.wd-test",
         ":cluster-broken-node.wd-test",
         ":cluster-cache-worker.js",
+        ":cluster-harness.mjs",
         ":cluster-cron.wd-test",
         ":cluster-deployment.wd-test",
         ":cluster-node.wd-test",
@@ -40,3 +42,22 @@ load("//:build/wd_js_test.bzl", "wd_js_test")
     ("cluster-test", "^(?!cluster: a cron)", "cluster-test.wd-test", 16),
     ("cluster-cron-test", "^cluster: a cron", "cluster-cron.wd-test", 2),
 ]]
+
+# The density benchmark (density.mjs): how many Durable Objects one instance holds live at once, and
+# what each costs, per storage mode. Manual: `bazel run :density -- [OPTIONS]`.
+js_binary(
+    name = "density",
+    data = [
+        ":cluster-harness.mjs",
+        ":density.wd-test",
+        ":density-worker.js",
+        ":fake-s3.mjs",
+        "//src/workerd/server:workerd",
+    ],
+    entry_point = "density.mjs",
+    env = {
+        "WORKERD_BINARY": "$(rootpath //src/workerd/server:workerd)",
+        "DENSITY_CONFIG": "$(rootpath :density.wd-test)",
+    },
+    tags = ["manual"],
+)
