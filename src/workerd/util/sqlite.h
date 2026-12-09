@@ -141,13 +141,32 @@ class SqliteDatabase {
       SqliteObserver& sqliteObserver = SqliteObserver::DEFAULT,
       kj::Maybe<const ActorAccountLimits&> actorAccountLimits = kj::none);
 
+  // How a connection on a named VFS uses memory, which such a VFS may serve better than SQLite's
+  // defaults do: a VFS whose file is a mapping of a cache shared by all its databases, such as
+  // cladefs's SQLite cells, reads it in place (`mmapSize`), so that the connection's own cache
+  // need hold little more than the pages a transaction changes. Unset fields keep SQLite's
+  // defaults.
+  struct Connection {
+    // Whether the connection keeps SQLite's lookaside memory (small allocations ahead, ~120 KiB).
+    bool lookaside = true;
+    // `PRAGMA mmap_size`: the bytes of the file it reads in place (SQLite caps it at its build's).
+    kj::Maybe<uint64_t> mmapSize;
+    // `PRAGMA cache_size`, in pages: below 3, SQLite allocates its cache's pages one at a time,
+    // as they are used, rather than some at once.
+    kj::Maybe<int> cachePages;
+    // `PRAGMA cache_spill`, in pages: how many changed pages a transaction keeps before it writes
+    // some to the file early, which a cache of a few pages would do at once otherwise.
+    kj::Maybe<int> spillPages;
+  };
+
   // Opens the database `name` on the SQLite VFS registered as `vfsName`, one this object neither
   // owns nor wraps, such as a loadable extension's (cladefs's SQLite cells, whose names its grants
-  // give). `reset()` empties such a database in place (SQLITE_DBCONFIG_RESET_DATABASE), as its VFS
-  // may have no file to remove.
+  // give), its connection set up as `connection` says. `reset()` empties such a database in place
+  // (SQLITE_DBCONFIG_RESET_DATABASE), as its VFS may have no file to remove.
   SqliteDatabase(kj::StringPtr vfsName,
       kj::StringPtr name,
       kj::WriteMode mode,
+      Connection connection,
       size_t sqliteMaxMemoryBytes = kj::maxValue,
       size_t sqliteMaxMemoryPerProcessBytes = kj::maxValue,
       SqliteObserver& sqliteObserver = SqliteObserver::DEFAULT,
@@ -431,6 +450,8 @@ class SqliteDatabase {
   // The VFS the database opens on: a `Vfs` of this library's, over a directory, or one registered
   // by name elsewhere.
   kj::OneOf<const Vfs*, kj::String> vfs;
+  // How a connection on a named VFS is set up (unused on a `Vfs` of this library's).
+  Connection connection;
   kj::Path path;
   bool readOnly;
   SqliteObserver& sqliteObserver;

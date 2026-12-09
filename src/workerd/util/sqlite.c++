@@ -639,11 +639,13 @@ SqliteDatabase::SqliteDatabase(const Vfs& vfs,
 SqliteDatabase::SqliteDatabase(kj::StringPtr vfsName,
     kj::StringPtr name,
     kj::WriteMode mode,
+    Connection connection,
     size_t sqliteMaxMemoryBytes,
     size_t sqliteMaxMemoryPerProcessBytes,
     SqliteObserver& sqliteObserver,
     kj::Maybe<const ActorAccountLimits&> actorAccountLimits)
     : vfs(kj::str(vfsName)),
+      connection(kj::mv(connection)),
       path(kj::Path({kj::str(name)})),
       readOnly(false),
       sqliteObserver(sqliteObserver),
@@ -673,6 +675,17 @@ void SqliteDatabase::init(kj::Maybe<kj::WriteMode> maybeMode) {
     int flags = SQLITE_OPEN_READWRITE;
     if (kj::has(mode, kj::WriteMode::CREATE)) flags |= SQLITE_OPEN_CREATE;
     SQLITE_CALL_NODB(sqlite3_open_v2(path.toString().cStr(), &db, flags, named.cStr()));
+    if (!connection.lookaside) {
+      // Before any statement is prepared, as SQLite requires: a null buffer of no slots.
+      SQLITE_CALL_NODB(sqlite3_db_config(db, SQLITE_DBCONFIG_LOOKASIDE, nullptr, 0, 0));
+    }
+    auto pragma = [&](kj::StringPtr name, auto value) {
+      auto sql = kj::str("PRAGMA ", name, " = ", value, ";");
+      SQLITE_CALL_NODB(sqlite3_exec(db, sql.cStr(), nullptr, nullptr, nullptr));
+    };
+    KJ_IF_SOME(bytes, connection.mmapSize) pragma("mmap_size", bytes);
+    KJ_IF_SOME(pages, connection.cachePages) pragma("cache_size", pages);
+    KJ_IF_SOME(pages, connection.spillPages) pragma("cache_spill", pages);
     setupSecurity(db);
     maybeDb = *db;
     return;
