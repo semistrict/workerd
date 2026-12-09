@@ -289,7 +289,7 @@ impl Cluster {
         if let Some(cells) = &self.cells {
             // Released only once the daemon's bucket holds what it committed: else the next
             // leader takes it once this host's daemon lets its cells go, after its lease.
-            if !cells.evict(ns, actor, epoch).await {
+            if !cells.evict(ns, actor, epoch, true).await {
                 tracing::warn!("cluster: {ns}/{actor}: its cells did not sync: not handed off");
                 return Ok(false);
             }
@@ -504,8 +504,8 @@ impl Cluster {
     pub async fn evict_actor(&self, ns: &str, actor: &str, epoch: u64) {
         match &self.cells {
             Some(cells) => {
-                // Unsynced, it stays dormant here, held: the next eviction syncs it.
-                cells.evict(ns, actor, epoch).await;
+                // Led here still, dormant: its commits on the host's WAL, a handoff syncing them.
+                cells.evict(ns, actor, epoch, false).await;
             }
             None => self.leaders.evict(ns, actor, epoch).await,
         }
