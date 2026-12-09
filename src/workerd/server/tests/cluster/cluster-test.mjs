@@ -242,6 +242,18 @@ async function runShard() {
   for (const server of fakeServers.values()) server.close();
 }
 
+// Nodes that embed their cladefs daemon (CLUSTER_CELLS_EMBEDDED=1, `daemonConfig`): a killed one
+// takes its host's WAL down with it, its objects' newest commits there alone until it restarts on
+// the same WAL (on EBS, fenced and restarted by the orchestrator, as the user deploys it,
+// 2026-12-09). A peer takes over none of them meanwhile: the tests of a peer's takeover of a killed
+// leader are the host daemons' suite's, and a killed node's restart is tested in both.
+const EMBEDDED = CELLS && env.CLUSTER_CELLS_EMBEDDED === '1';
+const PEER_TAKES_OVER = {
+  skip:
+    EMBEDDED &&
+    "an embedded daemon's WAL comes back with its node's restart: no peer takes over a killed leader",
+};
+
 // Node's SIGTERM is TerminateProcess on Windows, so a node cannot drain there.
 const SIGTERM_DRAINS = {
   skip: process.platform === 'win32' && 'SIGTERM does not drain on Windows',
@@ -509,8 +521,7 @@ async function withCluster(
     for (let i = 0; CELLS && i < numNodes; i++) {
       // With CLUSTER_CELLS_EMBEDDED=1, each node embeds its daemon (`daemonConfig`), its cells'
       // commits made durable together behind the output gate.
-      const embedded = env.CLUSTER_CELLS_EMBEDDED === '1';
-      hosts.push(await CellsHost.start(root, i, { embedded }));
+      hosts.push(await CellsHost.start(root, i, { embedded: EMBEDDED }));
     }
     for (let i = 0; i < numNodes; i++) {
       const localPath = join(root, `node${i}`);
@@ -670,105 +681,109 @@ test('cluster: a DO started by a forwarded request keeps its name', async () => 
   });
 });
 
-test('cluster: killing the leader allows another node to take over', async () => {
-  await withCluster(2, async ({ nodes, bucket }) => {
-    // Prime the DO on whichever node ends up leading it.
-    const initial = await fetchJson(
-      nodes[0].httpPort,
-      '/increment?name=takeover'
-    );
-    assert.strictEqual(initial.status, 200);
-    assert.strictEqual(initial.body.count, 1);
-    const originalLeader = initial.body.nodeId;
-    const leaderIndex = nodes.findIndex((n) => n.nodeId === originalLeader);
-    assert.notStrictEqual(leaderIndex, -1);
-    const survivorIndex = leaderIndex === 0 ? 1 : 0;
-    const survivor = nodes[survivorIndex];
-
-    // Facets and a deletion ride along: real SQLite, restored elsewhere.
-    for (const path of ['a', 'a', 'a,b%2Fc', 'x', 'x,y']) {
-      await facetAdd(nodes[0].httpPort, 'takeover', path);
-    }
-    // Nothing commits after the delete: it is durable once it returns.
-    const del = await fetchJson(
-      nodes[0].httpPort,
-      '/facet-delete?name=takeover&path=x'
-    );
-    assert.strictEqual(del.status, 200, JSON.stringify(del.body));
-
-    // Hard-kill the leader. SIGKILL leaves its lease record in place, so the
-    // survivor takes over once that lease expires.
-    await nodes[leaderIndex].stop({ signal: 'SIGKILL', timeoutMs: 2000 });
-
-    // Hit the survivor repeatedly. Requests fail until the dead leader's lease
-    // expires; then the survivor takes leadership. The persisted count must be
-    // preserved. Each request is bounded: one that hung once held this test
-    // for nine minutes. The probe only reads, as a request that timed out
-    // here may still run on the new leader.
-    let response = null;
-    let lastErr = null;
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      try {
-        response = await fetchJson(survivor.httpPort, '/get?name=takeover', {
-          timeoutMs: 10_000,
-        });
-        if (response.status === 200) break;
-      } catch (err) {
-        lastErr = err;
-      }
-      await sleep(200);
-    }
-    assert(
-      response !== null && response.status === 200,
-      `survivor never succeeded; last error: ${lastErr}`
-    );
-    assert.strictEqual(
-      response.body.nodeId,
-      survivor.nodeId,
-      `survivor (${survivor.nodeId}) must lead the DO after takeover, got ${response.body.nodeId}`
-    );
-    assert.strictEqual(
-      response.body.count,
-      1,
-      `persisted state must be preserved across takeover`
-    );
-
-    // Requests to the survivor continue to work and increment.
-    for (const count of [2, 3]) {
-      const followup = await fetchJson(
-        survivor.httpPort,
+test(
+  'cluster: killing the leader allows another node to take over',
+  PEER_TAKES_OVER,
+  async () => {
+    await withCluster(2, async ({ nodes, bucket }) => {
+      // Prime the DO on whichever node ends up leading it.
+      const initial = await fetchJson(
+        nodes[0].httpPort,
         '/increment?name=takeover'
       );
-      assert.strictEqual(followup.status, 200);
-      assert.strictEqual(followup.body.count, count);
-      assert.strictEqual(followup.body.nodeId, survivor.nodeId);
-    }
+      assert.strictEqual(initial.status, 200);
+      assert.strictEqual(initial.body.count, 1);
+      const originalLeader = initial.body.nodeId;
+      const leaderIndex = nodes.findIndex((n) => n.nodeId === originalLeader);
+      assert.notStrictEqual(leaderIndex, -1);
+      const survivorIndex = leaderIndex === 0 ? 1 : 0;
+      const survivor = nodes[survivorIndex];
 
-    const p = survivor.httpPort;
-    assert.strictEqual(await facetAdd(p, 'takeover', 'a'), 3);
-    assert.strictEqual(await facetAdd(p, 'takeover', 'a,b%2Fc'), 2);
-    assert.strictEqual(await facetAdd(p, 'takeover', 'x'), 1);
-    assert.strictEqual(await facetAdd(p, 'takeover', 'x,y'), 1);
+      // Facets and a deletion ride along: real SQLite, restored elsewhere.
+      for (const path of ['a', 'a', 'a,b%2Fc', 'x', 'x,y']) {
+        await facetAdd(nodes[0].httpPort, 'takeover', path);
+      }
+      // Nothing commits after the delete: it is durable once it returns.
+      const del = await fetchJson(
+        nodes[0].httpPort,
+        '/facet-delete?name=takeover&path=x'
+      );
+      assert.strictEqual(del.status, 200, JSON.stringify(del.body));
 
-    if (CELLS) {
-      // The bucket names each lane's cell under the object's prefix
-      // (`cells.rs`): the root's, and each facet's that lives.
-      const lanes = (
-        await bucket.list(`${objectPrefix(initial.body.id)}/cells/`)
-      )
-        .map((key) => key.slice(key.indexOf('/cells/') + '/cells/'.length))
-        .sort();
-      assert.deepStrictEqual(lanes, [
-        'a/b%2Fc/db',
-        'a/db',
-        'db',
-        'x/db',
-        'x/y/db',
-      ]);
-    }
-  });
-});
+      // Hard-kill the leader. SIGKILL leaves its lease record in place, so the
+      // survivor takes over once that lease expires.
+      await nodes[leaderIndex].stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+
+      // Hit the survivor repeatedly. Requests fail until the dead leader's lease
+      // expires; then the survivor takes leadership. The persisted count must be
+      // preserved. Each request is bounded: one that hung once held this test
+      // for nine minutes. The probe only reads, as a request that timed out
+      // here may still run on the new leader.
+      let response = null;
+      let lastErr = null;
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        try {
+          response = await fetchJson(survivor.httpPort, '/get?name=takeover', {
+            timeoutMs: 10_000,
+          });
+          if (response.status === 200) break;
+        } catch (err) {
+          lastErr = err;
+        }
+        await sleep(200);
+      }
+      assert(
+        response !== null && response.status === 200,
+        `survivor never succeeded; last error: ${lastErr}`
+      );
+      assert.strictEqual(
+        response.body.nodeId,
+        survivor.nodeId,
+        `survivor (${survivor.nodeId}) must lead the DO after takeover, got ${response.body.nodeId}`
+      );
+      assert.strictEqual(
+        response.body.count,
+        1,
+        `persisted state must be preserved across takeover`
+      );
+
+      // Requests to the survivor continue to work and increment.
+      for (const count of [2, 3]) {
+        const followup = await fetchJson(
+          survivor.httpPort,
+          '/increment?name=takeover'
+        );
+        assert.strictEqual(followup.status, 200);
+        assert.strictEqual(followup.body.count, count);
+        assert.strictEqual(followup.body.nodeId, survivor.nodeId);
+      }
+
+      const p = survivor.httpPort;
+      assert.strictEqual(await facetAdd(p, 'takeover', 'a'), 3);
+      assert.strictEqual(await facetAdd(p, 'takeover', 'a,b%2Fc'), 2);
+      assert.strictEqual(await facetAdd(p, 'takeover', 'x'), 1);
+      assert.strictEqual(await facetAdd(p, 'takeover', 'x,y'), 1);
+
+      if (CELLS) {
+        // The bucket names each lane's cell under the object's prefix
+        // (`cells.rs`): the root's, and each facet's that lives.
+        const lanes = (
+          await bucket.list(`${objectPrefix(initial.body.id)}/cells/`)
+        )
+          .map((key) => key.slice(key.indexOf('/cells/') + '/cells/'.length))
+          .sort();
+        assert.deepStrictEqual(lanes, [
+          'a/b%2Fc/db',
+          'a/db',
+          'db',
+          'x/db',
+          'x/y/db',
+        ]);
+      }
+    });
+  }
+);
 
 test(
   'cluster: draining node still routes in-flight requests to a remote leader',
@@ -1250,53 +1265,57 @@ test('cluster: KV reads are stale for at most cacheTtl', async () => {
 // KV fails over as any object does: once a namespace's leader dies, the
 // survivor reads its large values from the bucket, expires its keys, and
 // collects the blobs it replaces.
-test('cluster: a KV namespace survives its leader', async () => {
-  await withCluster(2, async ({ nodes, bucket, nodeKeys }) => {
-    const kv = (node, op, params) =>
-      fetchJson(node.httpPort, `/kv/${op}?${new URLSearchParams(params)}`, {
-        timeoutMs: 10_000,
-      });
-    await kv(nodes[0], 'put', { key: 'big', size: '100000' });
-    await kv(nodes[0], 'put', { key: 'ttl', value: 'v', ttl: '60' });
-    const records = await bucket.list(objectPrefix('', 'kv'));
-    const own = records.find((key) => key.endsWith('/leader.json'));
-    const leaderKey = JSON.parse(await bucket.get(own)).node;
-    const leader = nodes.find((n) => nodeKeys.get(n.nodeId) === leaderKey);
-    const survivor = nodes.find((n) => n !== leader);
-    await leader.stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+test(
+  'cluster: a KV namespace survives its leader',
+  PEER_TAKES_OVER,
+  async () => {
+    await withCluster(2, async ({ nodes, bucket, nodeKeys }) => {
+      const kv = (node, op, params) =>
+        fetchJson(node.httpPort, `/kv/${op}?${new URLSearchParams(params)}`, {
+          timeoutMs: 10_000,
+        });
+      await kv(nodes[0], 'put', { key: 'big', size: '100000' });
+      await kv(nodes[0], 'put', { key: 'ttl', value: 'v', ttl: '60' });
+      const records = await bucket.list(objectPrefix('', 'kv'));
+      const own = records.find((key) => key.endsWith('/leader.json'));
+      const leaderKey = JSON.parse(await bucket.get(own)).node;
+      const leader = nodes.find((n) => nodeKeys.get(n.nodeId) === leaderKey);
+      const survivor = nodes.find((n) => n !== leader);
+      await leader.stop({ signal: 'SIGKILL', timeoutMs: 2000 });
 
-    // Requests fail until the dead leader's lease expires.
-    let got = null;
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      got = await kv(survivor, 'get', { key: 'big' }).catch(() => null);
-      if (got?.status === 200) break;
-      await sleep(200);
-    }
-    assert.strictEqual(got?.status, 200, JSON.stringify(got?.body));
-    assert.strictEqual(got.body.value.length, 100000);
+      // Requests fail until the dead leader's lease expires.
+      let got = null;
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline) {
+        got = await kv(survivor, 'get', { key: 'big' }).catch(() => null);
+        if (got?.status === 200) break;
+        await sleep(200);
+      }
+      assert.strictEqual(got?.status, 200, JSON.stringify(got?.body));
+      assert.strictEqual(got.body.value.length, 100000);
 
-    assert.strictEqual(
-      (await kv(survivor, 'get', { key: 'ttl' })).body.value,
-      'v'
-    );
-    await kv(survivor, 'clock', { advance: '61000' });
-    assert.strictEqual(
-      (await kv(survivor, 'get', { key: 'ttl' })).body.value,
-      null
-    );
-    const listed = await kv(survivor, 'list', { prefix: '' });
-    assert.deepStrictEqual(
-      listed.body.keys.map((k) => k.name),
-      ['big']
-    );
+      assert.strictEqual(
+        (await kv(survivor, 'get', { key: 'ttl' })).body.value,
+        'v'
+      );
+      await kv(survivor, 'clock', { advance: '61000' });
+      assert.strictEqual(
+        (await kv(survivor, 'get', { key: 'ttl' })).body.value,
+        null
+      );
+      const listed = await kv(survivor, 'list', { prefix: '' });
+      assert.deepStrictEqual(
+        listed.body.keys.map((k) => k.name),
+        ['big']
+      );
 
-    assert.strictEqual((await bucket.list('services/kv/')).length, 1);
-    await kv(survivor, 'put', { key: 'big', value: 'small' });
-    assert.strictEqual((await kv(survivor, 'gc', {})).status, 200);
-    assert.deepStrictEqual(await bucket.list('services/kv/'), []);
-  });
-});
+      assert.strictEqual((await bucket.list('services/kv/')).length, 1);
+      await kv(survivor, 'put', { key: 'big', value: 'small' });
+      assert.strictEqual((await kv(survivor, 'gc', {})).status, 200);
+      assert.deepStrictEqual(await bucket.list('services/kv/'), []);
+    });
+  }
+);
 
 // Where a Durable Object's records are in the bucket: a hash of its
 // namespace's uniqueKey, then its ID.
@@ -2015,43 +2034,81 @@ test("cluster: an alarm runs once on its object's leader", async () => {
   });
 });
 
-test("cluster: a killed leader's alarm runs once on a survivor", async () => {
-  await withCluster(2, async ({ nodes, bucket, nodeKeys }) => {
-    const set = await fetchJson(
-      nodes[0].httpPort,
-      '/set-alarm?name=orphan&ms=5000'
-    );
-    assert.strictEqual(set.status, 200, JSON.stringify(set.body));
-    const leaderIndex = nodes.findIndex((n) => n.nodeId === set.body.nodeId);
-    const survivor = nodes[1 - leaderIndex];
-    await nodes[leaderIndex].stop({ signal: 'SIGKILL', timeoutMs: 2000 });
-    // No request touches the object: the survivor finds the alarm in the
-    // dead leader's index once its lease lapses, and claims the object when
-    // the alarm fires. Watch the bucket for that claim, then the alarm.
-    const deadline = Date.now() + 30_000;
-    let res;
-    for (;;) {
-      if (
-        (await bucket.leader(set.body.id)) === nodeKeys.get(survivor.nodeId)
-      ) {
-        res = await fetchJson(survivor.httpPort, '/alarms?name=orphan', {
-          timeoutMs: 10_000,
-        });
-        if (res.body.fired.length > 0) break;
+test(
+  "cluster: a killed leader's alarm runs once on a survivor",
+  PEER_TAKES_OVER,
+  async () => {
+    await withCluster(2, async ({ nodes, bucket, nodeKeys }) => {
+      const set = await fetchJson(
+        nodes[0].httpPort,
+        '/set-alarm?name=orphan&ms=5000'
+      );
+      assert.strictEqual(set.status, 200, JSON.stringify(set.body));
+      const leaderIndex = nodes.findIndex((n) => n.nodeId === set.body.nodeId);
+      const survivor = nodes[1 - leaderIndex];
+      await nodes[leaderIndex].stop({ signal: 'SIGKILL', timeoutMs: 2000 });
+      // No request touches the object: the survivor finds the alarm in the
+      // dead leader's index once its lease lapses, and claims the object when
+      // the alarm fires. Watch the bucket for that claim, then the alarm.
+      const deadline = Date.now() + 30_000;
+      let res;
+      for (;;) {
+        if (
+          (await bucket.leader(set.body.id)) === nodeKeys.get(survivor.nodeId)
+        ) {
+          res = await fetchJson(survivor.httpPort, '/alarms?name=orphan', {
+            timeoutMs: 10_000,
+          });
+          if (res.body.fired.length > 0) break;
+        }
+        assert(Date.now() < deadline, `${survivor.nodeId} never ran the alarm`);
+        await sleep(200);
       }
-      assert(Date.now() < deadline, `${survivor.nodeId} never ran the alarm`);
-      await sleep(200);
-    }
-    assert.strictEqual(res.body.nodeId, survivor.nodeId);
-    assert.deepStrictEqual(res.body.fired, [survivor.nodeId]);
-  });
-});
+      assert.strictEqual(res.body.nodeId, survivor.nodeId);
+      assert.deepStrictEqual(res.body.fired, [survivor.nodeId]);
+    });
+  }
+);
 
 async function facetAdd(port, name, path) {
   const r = await fetchJson(port, `/facet-add?name=${name}&path=${path}`);
   assert.strictEqual(r.status, 200, JSON.stringify(r.body));
   return r.body.count;
 }
+
+// A node killed and restarted on its own disk (and its cells' host, the WAL with it) serves its
+// objects again, every commit it acknowledged there: a host's daemon kept them, or, embedded, its
+// WAL replayed them as the node booted it again.
+test('cluster: a killed node restarted serves every commit it acknowledged', async () => {
+  await withCluster(1, async ({ nodes }) => {
+    const [node] = nodes;
+    let count = 0;
+    for (let i = 0; i < 20; i++) {
+      const r = await fetchJson(node.httpPort, '/increment?name=restarted');
+      assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+      count = r.body.count;
+    }
+    assert.strictEqual(count, 20);
+    await node.stop({ signal: 'SIGKILL', timeoutMs: 5000 });
+    await node.start();
+    // Its own lease, of the instance killed, runs out before it leads the object again.
+    let after = null;
+    const until = Date.now() + 30_000;
+    while (Date.now() < until) {
+      after = await fetchJson(node.httpPort, '/get?name=restarted', {
+        timeoutMs: 20_000,
+      }).catch((err) => ({ status: null, body: { error: String(err) } }));
+      if (after.status === 200) break;
+      await sleep(200);
+    }
+    assert.strictEqual(after.status, 200, JSON.stringify(after.body));
+    assert.strictEqual(
+      after.body.count,
+      20,
+      'a commit acknowledged before the kill was lost'
+    );
+  });
+});
 
 // A facet's lane record the bucket refuses fails the object's next commit (`Cells::settle`), which
 // discards the tenure: the object comes back from the bucket's records, without the lane whose
