@@ -342,9 +342,15 @@ export class CellsHost {
   }
 
   // Starts host `i` of the cluster in `root`, once its control socket answers, its memory budget
-  // `memory` bytes (a size cladefs's config takes, as "256MiB"). An `embedded` host starts no
-  // daemon: the node beside it embeds one, booted from its configuration (`daemonConfig`).
-  static async start(root, i, { memory = '256MiB', embedded = false } = {}) {
+  // `memory` bytes (a size cladefs's config takes, as "256MiB"), its cells' commits uploaded at
+  // most `uploadInterval` seconds after they are made, if given (else cladefs's default). An
+  // `embedded` host starts no daemon: the node beside it embeds one, booted from its configuration
+  // (`daemonConfig`).
+  static async start(
+    root,
+    i,
+    { memory = '256MiB', embedded = false, uploadInterval } = {}
+  ) {
     // A socket's path is short (SUN_LEN): a directory of the system's own. The disk and WAL are
     // in `root`, the caller's, as the system's may be a tmpfs, which cladefs refuses (it reads and
     // writes its files bypassing the page cache).
@@ -365,6 +371,9 @@ export class CellsHost {
         'token = 1',
         '[bucket]',
         `url = "file://${join(root, 'cells-bucket')}/"`,
+        ...(uploadInterval === undefined
+          ? []
+          : [`upload_interval_secs = ${uploadInterval}`]),
         // A fixed memory budget, as a test host's: the governor, which sizes one, needs the
         // host's cgroup v2 and capabilities a test's sandbox has none of.
         '[memory]',
