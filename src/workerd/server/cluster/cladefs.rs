@@ -26,9 +26,15 @@ const NAME_BYTES: usize = 27;
 const CELL_BYTES: usize = 28;
 const WAL: u32 = 1;
 const DROP_WAL: u32 = 2;
+/// `SQLITE_CLADEFS_DEFERRED`: an embedded cell's commits durable once `sqlite_cladefs_durable`
+/// says.
+const DEFERRED: u32 = 1;
 
 type Grant = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int;
 type Boot = unsafe extern "C" fn(*const c_char) -> c_int;
+type GrantEmbedded = unsafe extern "C" fn(*const c_char, u32, *mut c_char, usize) -> c_int;
+type Done = unsafe extern "C" fn(*mut libc::c_void, c_int);
+type Durable = unsafe extern "C" fn(*const c_char, Done, *mut libc::c_void) -> c_int;
 type Revoke = unsafe extern "C" fn(*const c_char) -> c_int;
 type Create = unsafe extern "C" fn(*const c_char, u64, u64, u32, *mut c_char, usize) -> c_int;
 type Take = unsafe extern "C" fn(*const c_char, *const c_char, u64, u64, u32) -> c_int;
@@ -56,9 +62,8 @@ struct Functions {
 #[derive(Clone)]
 pub(crate) struct Extension {
     functions: Functions,
-    /// The VM socket of the host's daemon its cells are granted of, or none for the daemon workerd
-    /// embeds (`sqlite_cladefs_boot`).
-    vm_socket: Option<CString>,
+    /// The daemon its cells are granted of.
+    daemon: Daemon,
     control_socket: CString,
     tenant: u64,
     capacity: u64,
@@ -118,6 +123,28 @@ fn boot(find: &dyn Fn(&CStr) -> Result<*mut libc::c_void>, config: &std::path::P
     })
 }
 
+/// The daemon an extension's cells are of, and the functions that reach it.
+#[derive(Clone)]
+enum Daemon {
+    /// The host's cladefsd, at its VM socket of the cells' tenant.
+    Host { vm_socket: CString },
+    /// The one workerd embeds: its cells granted deferred, their commits made durable by
+    /// `sqlite_cladefs_durable`.
+    Embedded {
+        grant: GrantEmbedded,
+        durable: Durable,
+    },
+}
+
+/// What `sqlite_cladefs_durable` calls once a wait ends, from a thread of the daemon's: its errno,
+/// sent to the waiter (`Extension::durable`).
+unsafe extern "C" fn durable_done(arg: *mut libc::c_void, errno: c_int) {
+    // SAFETY: `arg` is the sender `Extension::durable` boxed for this call, which calls it once.
+    let done = unsafe { Box::from_raw(arg.cast::<futures::channel::oneshot::Sender<c_int>>()) };
+    // A waiter gone (its request dropped) needs no answer.
+    let _ = done.send(errno);
+}
+
 impl Extension {
     /// The functions of the extension at `setup.extension`, which workerd's SQLite must have
     /// loaded already (`RTLD_NOLOAD`): the VFS its databases open on is registered by that load.
@@ -175,20 +202,29 @@ impl Extension {
                 )?),
             }
         };
-        let vm_socket = match &setup.daemon {
-            CellsDaemon::Host { vm_socket } => Some(c_string(
-                "vmSocket",
-                vm_socket.as_os_str().as_encoded_bytes(),
-            )?),
+        let daemon = match &setup.daemon {
+            CellsDaemon::Host { vm_socket } => Daemon::Host {
+                vm_socket: c_string("vmSocket", vm_socket.as_os_str().as_encoded_bytes())?,
+            },
             CellsDaemon::Embedded { config } => {
                 boot(&find, config)?;
-                None
+                // SAFETY: each symbol is the function include/sqlite_cladefs.h declares for it.
+                unsafe {
+                    Daemon::Embedded {
+                        grant: std::mem::transmute::<*mut libc::c_void, GrantEmbedded>(find(
+                            c"sqlite_cladefs_grant_embedded",
+                        )?),
+                        durable: std::mem::transmute::<*mut libc::c_void, Durable>(find(
+                            c"sqlite_cladefs_durable",
+                        )?),
+                    }
+                }
             }
         };
         let wal = if setup.wal { WAL } else { 0 };
         Ok(Self {
             functions,
-            vm_socket,
+            daemon,
             control_socket: c_string(
                 "controlSocket",
                 setup.control_socket.as_os_str().as_encoded_bytes(),
@@ -202,20 +238,57 @@ impl Extension {
         })
     }
 
+    /// Returns once the commits so far of the database open as `name` are durable, if the cells
+    /// are the embedded daemon's, whose commits are ordered as made and durable once it says
+    /// (`sqlite_cladefs_durable`): waits of many objects' commits end together, at one sync of the
+    /// host's WAL. A database not open, or made durable as it commits, has nothing to wait for.
+    pub(crate) async fn durable(&self, name: &str) -> Result<()> {
+        let Daemon::Embedded { durable, .. } = &self.daemon else {
+            return Ok(());
+        };
+        let id = c_string("a name", name)?;
+        let (done, answer) = futures::channel::oneshot::channel::<c_int>();
+        let done = Box::into_raw(Box::new(done));
+        // SAFETY: a C string, and a callback taking the box made for it, once, unless the call
+        // refuses at once, which calls it never.
+        match unsafe { durable(id.as_ptr(), durable_done, done.cast()) } {
+            0 => {}
+            refused => {
+                // SAFETY: never handed on: the call refused, calling no callback.
+                drop(unsafe { Box::from_raw(done) });
+                return match refused {
+                    libc::ENOENT | libc::EOPNOTSUPP => Ok(()),
+                    errno => Err(failed(&format!("making {name}'s commits durable"), errno)),
+                };
+            }
+        }
+        match answer.await {
+            Ok(0) => Ok(()),
+            Ok(errno) => Err(failed(&format!("making {name}'s commits durable"), errno)),
+            Err(_) => Err(Error::Replica(format!(
+                "{name}: the daemon dropped a wait of its commits"
+            ))),
+        }
+    }
+
     /// Grants `cell` to the VFS: the name its database opens by.
     pub(crate) fn grant(&self, cell: &str) -> Result<String> {
         let id = c_string("a cell", cell)?;
         let mut name = [0 as c_char; NAME_BYTES];
         // SAFETY: C strings, and room of `name.len()` bytes.
         let errno = unsafe {
-            (self.functions.grant)(
-                self.vm_socket
-                    .as_ref()
-                    .map_or(std::ptr::null(), |socket| socket.as_ptr()),
-                id.as_ptr(),
-                name.as_mut_ptr(),
-                name.len(),
-            )
+            match &self.daemon {
+                Daemon::Host { vm_socket } => (self.functions.grant)(
+                    vm_socket.as_ptr(),
+                    id.as_ptr(),
+                    name.as_mut_ptr(),
+                    name.len(),
+                ),
+                // Its commits made durable by `durable`, many cells' at once (`Cells::settle`).
+                Daemon::Embedded { grant, .. } => {
+                    grant(id.as_ptr(), DEFERRED, name.as_mut_ptr(), name.len())
+                }
+            }
         };
         match errno {
             0 => written(&name),

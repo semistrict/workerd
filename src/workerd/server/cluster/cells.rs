@@ -736,11 +736,23 @@ impl Cells {
         let key = object_key(ns, actor);
         let turn = self.turn(&key);
         drop(turn.lock().await);
-        let Some(e) = self.unrecorded.borrow_mut().remove(&key) else {
-            return Ok(());
+        if let Some(e) = self.unrecorded.borrow_mut().remove(&key) {
+            self.close(ns, actor);
+            return Err(Error::Replica(format!("{key}: its facets' records: {e}")));
+        }
+        // Its lanes' commits durable, an embedded daemon's cells' being ordered as made: each a
+        // wait of its own, many objects' ending together at one sync of the host's WAL.
+        let names: Vec<String> = match self.objects.borrow().get(&key) {
+            Some(object) => object
+                .lanes
+                .values()
+                .filter_map(|lane| lane.name.clone())
+                .collect(),
+            None => Vec::new(),
         };
-        self.close(ns, actor);
-        Err(Error::Replica(format!("{key}: its facets' records: {e}")))
+        let waits = names.iter().map(|name| self.extension.durable(name));
+        futures::future::try_join_all(waits).await?;
+        Ok(())
     }
 
     /// Whether an object is open here, or opened by its claim.
