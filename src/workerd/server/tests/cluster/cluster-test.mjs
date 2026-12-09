@@ -2087,6 +2087,12 @@ test(
         `a facet whose record failed was acknowledged: ${JSON.stringify(refused.body)}`
       );
       assert((await bucket.faultHits())[0] > 0, 'no lane record was written');
+      // The failure reported, not panicked on: a panic, which the bridge to C++ catches, skipped
+      // the object's close (`Cells::settle` borrowed `unrecorded` twice).
+      assert(
+        !/panicked|BorrowMutError|already borrowed/.test(node.stderr),
+        `the commit's record failure panicked: ${node.stderr.slice(-2000)}`
+      );
       await bucket.setFaults([]);
       // The object again, from the bucket's records: a facet of no record is a new one.
       let after = null;
