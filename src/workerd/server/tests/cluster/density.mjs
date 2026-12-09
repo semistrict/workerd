@@ -9,7 +9,9 @@
 //   local    workerd's default, a SQLite file each on the instance's disk;
 //   cluster  one instance of a cluster on a fake S3, its files under the cluster's log;
 //   cells    the same, the files SQLite cells of a cladefs daemon beside it (CLUSTER_CELLS_CLADEFSD
-//            and CLUSTER_CELLS_EXTENSION, as cluster-test.mjs takes them).
+//            and CLUSTER_CELLS_EXTENSION, as cluster-test.mjs takes them);
+//   embedded the same, the cells of a cladefs daemon workerd embeds (`daemonConfig`), open in its
+//            process: no daemon of its own, the extension the cells mode's.
 //
 // Each mode starts afresh and grows the count of objects step by step (`--steps`): it starts the
 // step's new objects (`cold`, each writing a row), writes a row to every object started so far
@@ -83,11 +85,11 @@ const STEP_SECONDS = Number(options['step-seconds'] ?? 600);
 const CELLS_MEMORY = options['cells-memory'] ?? '4GiB';
 for (const mode of MODES) {
   assert(
-    ['bare', 'local', 'cluster', 'cells'].includes(mode),
+    ['bare', 'local', 'cluster', 'cells', 'embedded'].includes(mode),
     `no mode ${mode}`
   );
   assert(
-    mode !== 'cells' || CELLS,
+    !['cells', 'embedded'].includes(mode) || CELLS,
     'cells need CLUSTER_CELLS_CLADEFSD and CLUSTER_CELLS_EXTENSION'
   );
 }
@@ -208,7 +210,7 @@ async function start(mode, root) {
   const node = {
     binary: env.WORKERD_BINARY,
     config: env.DENSITY_CONFIG,
-    configName: mode === 'cells' ? 'cluster' : mode,
+    configName: ['cells', 'embedded'].includes(mode) ? 'cluster' : mode,
     localPath,
     disk: 'local',
     nodeId: 'density',
@@ -221,10 +223,12 @@ async function start(mode, root) {
   }
   const s3 = new FakeS3Server({ dialect: 's3' });
   await s3.listen();
-  const cells =
-    mode === 'cells'
-      ? await CellsHost.start(root, 0, { memory: CELLS_MEMORY })
-      : null;
+  const cells = ['cells', 'embedded'].includes(mode)
+    ? await CellsHost.start(root, 0, {
+        memory: CELLS_MEMORY,
+        embedded: mode === 'embedded',
+      })
+    : null;
   const workerd = new ClusterNode({
     ...node,
     s3Port: s3.port,
@@ -233,7 +237,8 @@ async function start(mode, root) {
   await workerd.start();
   return {
     workerd,
-    cells,
+    // A daemon of its own, to sample: an embedded one is workerd's.
+    cladefsd: mode === 'cells' ? cells : null,
     stop: async () => {
       await workerd.stop({ signal: 'SIGKILL' });
       await cells?.stop();
@@ -245,7 +250,9 @@ async function start(mode, root) {
 async function sample(run) {
   return {
     workerd: await processSample(run.workerd.pid),
-    ...(run.cells ? { cladefsd: await processSample(run.cells.pid) } : {}),
+    ...(run.cladefsd
+      ? { cladefsd: await processSample(run.cladefsd.pid) }
+      : {}),
     host: await meminfo(),
   };
 }
