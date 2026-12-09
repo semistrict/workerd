@@ -88,6 +88,18 @@ pub enum CellsDaemon {
 /// Dormant objects this node keeps their cells held open for, to resume at once.
 const DORMANT_MAX: usize = 1024;
 
+/// Tests may lower the dormant cap through this environment variable to exercise eviction past it
+/// without starting over a thousand objects.
+const DORMANT_MAX_ENV: &str = "WORKERD_CLUSTER_CELLS_DORMANT_MAX";
+
+fn dormant_max() -> usize {
+    std::env::var(DORMANT_MAX_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DORMANT_MAX)
+}
+
 /// Takes `cell` onto this host at `epoch`, waiting out its last host's release of it: a cell whose
 /// commits wait for the host's WAL names that WAL in its head until its host closes it, after its
 /// last connection, and another host's take is refused meanwhile (`EBUSY`). Past the extension's
@@ -251,6 +263,7 @@ pub struct Cells {
     /// Objects whose facets' records failed to be written: their next commit fails (`settle`).
     unrecorded: Rc<RefCell<HashMap<String, Error>>>,
     serial: std::cell::Cell<u64>,
+    dormant_max: usize,
     spawn: Spawn,
 }
 
@@ -272,6 +285,7 @@ impl Cells {
             turns: RefCell::default(),
             unrecorded: Rc::default(),
             serial: std::cell::Cell::new(0),
+            dormant_max: dormant_max(),
             spawn: Rc::clone(&setup.spawn),
         })
     }
@@ -851,24 +865,25 @@ impl Cells {
             // here serves and a handoff syncs; a takeover elsewhere waits for them.
             tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}");
         }
-        // Bounded: past DORMANT_MAX, the dormant object closed longest ago lets go.
-        let oldest = {
-            let dormant = self.dormant.borrow();
-            (dormant.len() >= DORMANT_MAX)
+        // Insert into `dormant` before any `.await` so `key` is never absent from both `retiring`
+        // and `dormant` while `let_go` runs for an older evicted entry.
+        self.dormant.borrow_mut().insert(key, object);
+        // Bounded: past `dormant_max`, the dormant object closed longest ago lets go.
+        let gone = {
+            let mut dormant = self.dormant.borrow_mut();
+            let oldest = (dormant.len() > self.dormant_max)
                 .then(|| {
                     dormant
                         .iter()
                         .min_by_key(|(_, o)| o.serial)
                         .map(|(k, _)| k.clone())
                 })
-                .flatten()
+                .flatten();
+            oldest.and_then(|oldest| dormant.remove(&oldest))
         };
-        if let Some(oldest) = oldest
-            && let Some(gone) = self.dormant.borrow_mut().remove(&oldest)
-        {
+        if let Some(gone) = gone {
             self.let_go(gone, true).await;
         }
-        self.dormant.borrow_mut().insert(key, object);
         synced.is_ok()
     }
 
@@ -907,7 +922,15 @@ impl Cells {
     pub fn dormant(&self, ns: &str, actor: &str) -> Option<Epoch> {
         let key = object_key(ns, actor);
         let retiring = self.retiring.borrow().get(&key).map(|o| o.epoch);
-        retiring.or_else(|| self.dormant.borrow().get(&key).map(|o| o.epoch))
+        if retiring.is_some() {
+            return retiring;
+        }
+        let mut dormant = self.dormant.borrow_mut();
+        let object = dormant.get_mut(&key)?;
+        // Touch it so a concurrent `evict` past `dormant_max` does not pop the entry this claim
+        // is about to resume (`take_over`).
+        object.serial = self.next_serial();
+        Some(object.epoch)
     }
 
     /// Forget an object this node handed off, its cells synced: their holds and names let go at
