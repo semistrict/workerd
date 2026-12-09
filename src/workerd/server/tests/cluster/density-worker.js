@@ -4,7 +4,8 @@
 
 // The density benchmark's worker (density.mjs): `/?name=N&bytes=B` routes to the Durable Object
 // named N, which appends a row of B bytes (default 100) to its SQLite table and answers how many
-// rows it holds.
+// rows it holds. Under density.wd-test's `bare` config the object is a Bare one, which holds no
+// storage, only a count in memory: what an object costs workerd before its storage.
 
 export class Cell {
   constructor(ctx) {
@@ -22,9 +23,21 @@ export class Cell {
   }
 }
 
+export class Bare {
+  n = 0;
+
+  fetch() {
+    return new Response(String(++this.n));
+  }
+}
+
 export default {
   fetch(request, env) {
     const name = new URL(request.url).searchParams.get('name');
-    return env.CELL.get(env.CELL.idFromName(name)).fetch(request);
+    // An ephemeral namespace's objects are named, not IDs.
+    const stub = env.BARE
+      ? env.CELL.get(name)
+      : env.CELL.get(env.CELL.idFromName(name));
+    return stub.fetch(request);
   },
 };
