@@ -5,7 +5,8 @@
 // The S3 calls a bucket cluster and its R2 binding make, for tests,
 // path-style (`/<bucket>/<key>`): HEAD; GET, whole or of a `Range` (206, or
 // 416 `InvalidRange`); PUT (conditional on If-Match or If-None-Match: *);
-// DELETE; ListObjectsV2 (prefix, start-after, max-keys, delimiter,
+// DELETE, and DeleteObjects (`POST ?delete`, as object_store deletes in
+// batches); ListObjectsV2 (prefix, start-after, max-keys, delimiter,
 // continuation-token); and multipart uploads: initiate (`POST ?uploads`),
 // upload a part (`PUT ?partNumber&uploadId`), ListParts (`GET ?uploadId`),
 // complete (`POST ?uploadId`) and abort (`DELETE ?uploadId`). It runs in the
@@ -68,6 +69,15 @@ const CONTENT = [
   'content-encoding',
   'cache-control',
 ];
+
+function unescapeXml(s) {
+  return s
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
 
 function escape(s) {
   return s
@@ -232,6 +242,23 @@ export class FakeS3Server {
 
     if (req.method === 'GET' && key === '') {
       return xml(this.#list(url.searchParams));
+    }
+    if (req.method === 'POST' && key === '' && url.searchParams.has('delete')) {
+      // DeleteObjects: each <Key> deleted, as a DELETE of it is; quiet or not, each answered
+      // deleted, as S3 answers a key it holds none of.
+      const keys = [
+        ...(await readBody(req))
+          .toString('utf8')
+          .matchAll(/<Key>([^<]*)<\/Key>/g),
+      ].map((m) => unescapeXml(m[1]));
+      for (const deleted of keys) this.#objects.delete(deleted);
+      return xml(
+        '<DeleteResult>' +
+          keys
+            .map((k) => `<Deleted><Key>${escape(k)}</Key></Deleted>`)
+            .join('') +
+          '</DeleteResult>'
+      );
     }
 
     const counted = key.slice(key.indexOf('/') + 1);
