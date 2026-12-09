@@ -781,27 +781,53 @@ impl Cells {
         }
     }
 
-    /// Keep an object workerd evicted: its cells synced to the daemon's bucket, so that the next
-    /// leader, here or elsewhere, finds what it committed, and held still, dormant, so that the
-    /// next request here resumes it at once. Whether its cells synced: a handoff releases no object
-    /// whose cells hold commits the bucket lacks.
-    pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch) -> bool {
-        let key = object_key(ns, actor);
-        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here.
-        let Some(object) = self.retiring.borrow().get(&key).cloned() else {
-            // Evicted before, or not here at all: synced as its last eviction left it, or nothing
-            // of it here to sync.
-            return self.dormant.borrow().get(&key).is_none_or(|o| o.synced);
-        };
+    /// Syncs `cells` to the daemon's bucket, one after another, off the loop.
+    async fn sync_cells(&self, cells: Vec<String>) -> Result<()> {
         let extension = self.extension.clone();
-        let cells: Vec<String> = object.lanes.values().map(|l| l.cell.clone()).collect();
-        let synced = blocking(move || {
+        blocking(move || {
             for cell in &cells {
                 extension.sync(cell)?;
             }
             Ok(())
         })
-        .await;
+        .await
+    }
+
+    /// Keep an object workerd evicted, held still, dormant, so that the next request here resumes
+    /// it at once; with `sync` (a handoff), its cells synced to the daemon's bucket first, so that
+    /// the next leader elsewhere finds what it committed. An idle eviction leaves its commits on the
+    /// host's WAL, durable, uploaded as the daemon's interval says. Whether its cells synced: a
+    /// handoff releases no object whose cells hold commits the bucket lacks.
+    pub async fn evict(&self, ns: &str, actor: &str, epoch: Epoch, sync: bool) -> bool {
+        let key = object_key(ns, actor);
+        // Seen as closed here (`dormant`) while it syncs: a request meanwhile resumes it here.
+        let Some(object) = self.retiring.borrow().get(&key).cloned() else {
+            // Evicted before, or not here at all: nothing of it here to sync, or synced as its
+            // last eviction left it, or, unsynced and asked to sync (a handoff), synced now.
+            let unsynced = (self.dormant.borrow().get(&key))
+                .filter(|o| sync && !o.synced)
+                .map(|o| (o.serial, o.lanes.values().map(|l| l.cell.clone()).collect()));
+            let Some((serial, cells)) = unsynced else {
+                return self.dormant.borrow().get(&key).is_none_or(|o| o.synced);
+            };
+            let synced = self.sync_cells(cells).await.is_ok();
+            if let Some(object) = self.dormant.borrow_mut().get_mut(&key)
+                && object.serial == serial
+            {
+                object.synced = synced;
+            }
+            return synced;
+        };
+        // An idle object's eviction (`sync` false) leaves its commits on the host's WAL, durable,
+        // uploaded as the daemon's interval says: it is led here still, the next request resuming
+        // it here. Only one leaving this host, a handoff, syncs them to the bucket first.
+        let synced = match sync {
+            true => {
+                self.sync_cells(object.lanes.values().map(|l| l.cell.clone()).collect())
+                    .await
+            }
+            false => Err(Error::Replica(format!("{key}: evicted idle, not synced"))),
+        };
         // This closing's, unless resumed meanwhile, or closed again, whose own eviction decides.
         let mine = self
             .retiring
@@ -820,9 +846,9 @@ impl Cells {
             self.let_go(object, true).await;
             return false;
         }
-        if let Err(e) = &synced {
+        if sync && let Err(e) = &synced {
             // Dormant still, held: the commits the bucket lacks are this host's, which a resume
-            // here serves and the next eviction syncs; a takeover elsewhere waits for them.
+            // here serves and a handoff syncs; a takeover elsewhere waits for them.
             tracing::warn!("cluster: {key}: syncing its cells at eviction: {e}");
         }
         // Bounded: past DORMANT_MAX, the dormant object closed longest ago lets go.
