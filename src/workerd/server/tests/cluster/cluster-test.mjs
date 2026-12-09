@@ -2110,12 +2110,13 @@ test('cluster: a killed node restarted serves every commit it acknowledged', asy
   });
 });
 
-// A facet's lane record the bucket refuses fails the object's next commit (`Cells::settle`), which
-// discards the tenure: the object comes back from the bucket's records, without the lane whose
-// record failed, rather than keep it here as if recorded (Codex's review of the cells store,
-// review 995).
+// A facet's deletion whose record the bucket refuses to delete fails the object's next commit
+// (`Cells::settle`), which discards the tenure: the object comes back from the bucket's records, the
+// facet with it, its deletion never acknowledged, rather than gone here while its record names it
+// (Codex's review of the cells store, hotbed review 995: `settle` borrowed `unrecorded` twice,
+// panicked, and never closed the object).
 test(
-  'cluster: a facet record the bucket refuses fails the commit and keeps no lane',
+  'cluster: a facet deletion whose record the bucket keeps fails and keeps the facet',
   {
     skip:
       !CELLS && 'cells only: a facet is a cell lane, recorded in the bucket',
@@ -2123,35 +2124,39 @@ test(
   async () => {
     await withCluster(1, async ({ nodes, bucket }) => {
       const [node] = nodes;
-      const first = await fetchJson(node.httpPort, '/increment?name=records');
-      assert.strictEqual(first.status, 200, JSON.stringify(first.body));
+      assert.strictEqual(await facetAdd(node.httpPort, 'records', 'f'), 1);
+      const { body } = await fetchJson(
+        node.httpPort,
+        '/increment?name=records'
+      );
       await bucket.setFaults([
         {
-          prefix: `${objectPrefix(first.body.id)}/cells/`,
-          method: 'PUT',
-          status: 500,
+          prefix: `${objectPrefix(body.id)}/cells/`,
+          method: 'DELETE',
+          // Refused for good, as a 5xx would be retried.
+          status: 403,
           times: 1000,
         },
       ]);
-      const refused = await fetchJson(
+      const deleted = await fetchJson(
         node.httpPort,
-        '/facet-add?name=records&path=f',
+        '/facet-delete?name=records&path=f',
         { timeoutMs: 20_000 }
       );
       assert.notStrictEqual(
-        refused.status,
+        deleted.status,
         200,
-        `a facet whose record failed was acknowledged: ${JSON.stringify(refused.body)}`
+        `a deletion whose record stayed was acknowledged: ${JSON.stringify(deleted.body)}`
       );
-      assert((await bucket.faultHits())[0] > 0, 'no lane record was written');
-      // The failure reported, not panicked on: a panic, which the bridge to C++ catches, skipped
-      // the object's close (`Cells::settle` borrowed `unrecorded` twice).
+      assert((await bucket.faultHits())[0] > 0, 'no lane record was deleted');
+      // The failure reported, not panicked on (a panic, which the bridge to C++ catches, skipped
+      // the object's close).
       assert(
         !/panicked|BorrowMutError|already borrowed/.test(node.stderr),
         `the commit's record failure panicked: ${node.stderr.slice(-2000)}`
       );
       await bucket.setFaults([]);
-      // The object again, from the bucket's records: a facet of no record is a new one.
+      // The object again, from the bucket's records: the facet, never deleted, counts on.
       let after = null;
       const until = Date.now() + 15_000;
       while (Date.now() < until) {
@@ -2168,8 +2173,8 @@ test(
       assert.strictEqual(after.status, 200, JSON.stringify(after.body));
       assert.strictEqual(
         after.body.count,
-        1,
-        'the lane whose record failed was kept: its facet counted on'
+        2,
+        'the facet whose deletion failed was lost: it counted from 1 again'
       );
     });
   }
