@@ -412,9 +412,23 @@ fn cells_setup(
             }
             Ok(value.into())
         };
+    let daemon = match text(cells.get_daemon_config())?.as_str() {
+        "" => cluster::CellsDaemon::Host {
+            vm_socket: path(cells.get_vm_socket(), "vmSocket")?,
+        },
+        config if text(cells.get_vm_socket())?.is_empty() => cluster::CellsDaemon::Embedded {
+            config: config.into(),
+        },
+        _ => {
+            return Err(kj::failed!(
+                "cluster: cells.vmSocket and cells.daemonConfig name two daemons: one, the host's \
+                 or one workerd embeds"
+            ));
+        }
+    };
     let setup = cluster::CellsSetup {
         extension: path(cells.get_extension(), "extension")?,
-        vm_socket: path(cells.get_vm_socket(), "vmSocket")?,
+        daemon,
         control_socket: path(cells.get_control_socket(), "controlSocket")?,
         tenant: cells.get_tenant(),
         capacity: cells.get_capacity(),

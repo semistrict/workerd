@@ -408,7 +408,8 @@ struct ClusterCells {
   # through its C functions.
 
   vmSocket @1 :Text;
-  # The daemon's VM socket of the cells' tenant, which databases open cells over.
+  # The daemon's VM socket of the cells' tenant, which databases open cells over: a cladefsd of the
+  # host's. Empty with `daemonConfig`.
 
   controlSocket @2 :Text;
   # The daemon's control socket, which makes, takes, forks and deletes cells.
@@ -436,6 +437,14 @@ struct ClusterCells {
   # How long a takeover waits for the object's last host to let its cells go (a cell on the host's
   # WAL is let go once its commits are uploaded) before it fails, or with `takeOverLostWal` drops
   # them.
+
+  daemonConfig @8 :Text;
+  # The configuration (cladefsd's TOML file) of a cladefs daemon workerd embeds, rather than a
+  # cladefsd of the host's (`vmSocket`): booted in workerd's process as it starts, through the
+  # extension, its cells open in the process with no connection, window or thread each, as an
+  # instance holding a database per live object needs. Its control socket, which the
+  # configuration names, is `controlSocket`. workerd is the host's cladefs daemon then: no cladefsd
+  # serves the same disks.
 }
 
 struct TracingOptions {

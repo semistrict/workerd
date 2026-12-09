@@ -84,6 +84,7 @@ pub use bucket::Version;
 pub use bucket::Written;
 pub use bucket::refused;
 pub use cells::Cells;
+pub use cells::CellsDaemon;
 pub use cells::CellsSetup;
 pub use cluster::Cluster;
 pub use cluster::Route;

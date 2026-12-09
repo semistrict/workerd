@@ -207,6 +207,7 @@ impl Config {
                 match *field {
                     CLUSTER_CELLS_EXTENSION => setting.set_extension(value.as_str()),
                     CLUSTER_CELLS_VM_SOCKET => setting.set_vm_socket(value.as_str()),
+                    CLUSTER_CELLS_DAEMON_CONFIG => setting.set_daemon_config(value.as_str()),
                     _ => setting.set_control_socket(value.as_str()),
                 }
             }
@@ -519,12 +520,14 @@ pub const CLUSTER_KEY: &str = "WORKERD_CLUSTER_KEY";
 pub const CLUSTER_KEY_FILE: &str = "WORKERD_CLUSTER_KEY_FILE";
 /// The environment variable that holds the cluster bucket, over the config's.
 pub const CLUSTER_BUCKET: &str = "WORKERD_CLUSTER_BUCKET";
-/// The environment variables that set `cluster.cells`'s `extension`, `vmSocket` and
-/// `controlSocket` over the config's: each instance's own host's daemon and its build's extension,
-/// where the instances' configs are one. Setting any keeps objects' databases in cells.
+/// The environment variables that set `cluster.cells`'s `extension`, `vmSocket`, `daemonConfig`
+/// and `controlSocket` over the config's: each instance's own host's daemon, or the configuration
+/// of the one it embeds, and its build's extension, where the instances' configs are one. Setting
+/// any keeps objects' databases in cells.
 pub const CLUSTER_CELLS_EXTENSION: &str = "WORKERD_CLUSTER_CELLS_EXTENSION";
 pub const CLUSTER_CELLS_VM_SOCKET: &str = "WORKERD_CLUSTER_CELLS_VM_SOCKET";
 pub const CLUSTER_CELLS_CONTROL_SOCKET: &str = "WORKERD_CLUSTER_CELLS_CONTROL_SOCKET";
+pub const CLUSTER_CELLS_DAEMON_CONFIG: &str = "WORKERD_CLUSTER_CELLS_DAEMON_CONFIG";
 
 /// The `cluster.cells` fields the environment sets, by variable.
 fn cells_environment(var: Env<'_>) -> Vec<(&'static str, String)> {
@@ -532,6 +535,7 @@ fn cells_environment(var: Env<'_>) -> Vec<(&'static str, String)> {
         CLUSTER_CELLS_EXTENSION,
         CLUSTER_CELLS_VM_SOCKET,
         CLUSTER_CELLS_CONTROL_SOCKET,
+        CLUSTER_CELLS_DAEMON_CONFIG,
     ]
     .into_iter()
     .filter_map(|name| Some((name, non_blank(&var(name)?)?)))

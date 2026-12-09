@@ -18,7 +18,7 @@ use std::ffi::c_int;
 use crate::Epoch;
 use crate::Error;
 use crate::Result;
-use crate::cells::CellsSetup;
+use crate::cells::{CellsDaemon, CellsSetup};
 
 /// `SQLITE_CLADEFS_NAME_BYTES`, `SQLITE_CLADEFS_CELL_BYTES`, `SQLITE_CLADEFS_WAL` and
 /// `SQLITE_CLADEFS_DROP_WAL` (cladefs's `include/sqlite_cladefs.h`).
@@ -28,6 +28,7 @@ const WAL: u32 = 1;
 const DROP_WAL: u32 = 2;
 
 type Grant = unsafe extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int;
+type Boot = unsafe extern "C" fn(*const c_char) -> c_int;
 type Revoke = unsafe extern "C" fn(*const c_char) -> c_int;
 type Create = unsafe extern "C" fn(*const c_char, u64, u64, u32, *mut c_char, usize) -> c_int;
 type Take = unsafe extern "C" fn(*const c_char, *const c_char, u64, u64, u32) -> c_int;
@@ -55,7 +56,9 @@ struct Functions {
 #[derive(Clone)]
 pub(crate) struct Extension {
     functions: Functions,
-    vm_socket: CString,
+    /// The VM socket of the host's daemon its cells are granted of, or none for the daemon workerd
+    /// embeds (`sqlite_cladefs_boot`).
+    vm_socket: Option<CString>,
     control_socket: CString,
     tenant: u64,
     capacity: u64,
@@ -93,9 +96,32 @@ fn written(out: &[c_char]) -> Result<String> {
         .to_owned())
 }
 
+/// Boots the daemon workerd embeds from the configuration at `config`, once a process: a node
+/// made again in the process finds it booted, as the first boot left it.
+fn boot(find: &dyn Fn(&CStr) -> Result<*mut libc::c_void>, config: &std::path::Path) -> Result<()> {
+    // The process's one daemon, as libcladefs embeds one a process: its boot's outcome.
+    static BOOTED: std::sync::OnceLock<std::result::Result<(), c_int>> = std::sync::OnceLock::new();
+    // SAFETY: the symbol is the function include/sqlite_cladefs.h declares for it.
+    let call =
+        unsafe { std::mem::transmute::<*mut libc::c_void, Boot>(find(c"sqlite_cladefs_boot")?) };
+    let path = c_string("daemonConfig", config.as_os_str().as_encoded_bytes())?;
+    // SAFETY: a C string.
+    let booted = *BOOTED.get_or_init(|| match unsafe { call(path.as_ptr()) } {
+        0 => Ok(()),
+        errno => Err(errno),
+    });
+    booted.map_err(|errno| {
+        failed(
+            &format!("booting the cladefs daemon of {}", config.display()),
+            errno,
+        )
+    })
+}
+
 impl Extension {
     /// The functions of the extension at `setup.extension`, which workerd's SQLite must have
     /// loaded already (`RTLD_NOLOAD`): the VFS its databases open on is registered by that load.
+    /// With an embedded daemon (`CellsDaemon::Embedded`), boots it through the extension, once.
     pub(crate) fn find(setup: &CellsSetup) -> Result<Self> {
         let path = c_string("extension", setup.extension.as_os_str().as_encoded_bytes())?;
         // SAFETY: a lookup of a library loaded already, which stays loaded for the process: SQLite
@@ -149,10 +175,20 @@ impl Extension {
                 )?),
             }
         };
+        let vm_socket = match &setup.daemon {
+            CellsDaemon::Host { vm_socket } => Some(c_string(
+                "vmSocket",
+                vm_socket.as_os_str().as_encoded_bytes(),
+            )?),
+            CellsDaemon::Embedded { config } => {
+                boot(&find, config)?;
+                None
+            }
+        };
         let wal = if setup.wal { WAL } else { 0 };
         Ok(Self {
             functions,
-            vm_socket: c_string("vmSocket", setup.vm_socket.as_os_str().as_encoded_bytes())?,
+            vm_socket,
             control_socket: c_string(
                 "controlSocket",
                 setup.control_socket.as_os_str().as_encoded_bytes(),
@@ -173,7 +209,9 @@ impl Extension {
         // SAFETY: C strings, and room of `name.len()` bytes.
         let errno = unsafe {
             (self.functions.grant)(
-                self.vm_socket.as_ptr(),
+                self.vm_socket
+                    .as_ref()
+                    .map_or(std::ptr::null(), |socket| socket.as_ptr()),
                 id.as_ptr(),
                 name.as_mut_ptr(),
                 name.len(),
