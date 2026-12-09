@@ -482,6 +482,20 @@ class FacetAlarmHooks final: public ActorSqlite::Hooks {
 // cells of the host's daemon, each opened by the name a grant gave for it.
 constexpr kj::StringPtr CELLS_VFS = "cladefs"_kj;
 
+// A cell's connection reads its database in place, from the window the daemon maps its shared
+// cache's pages into, so that the connection's own memory holds the pages a transaction changes
+// and little else: a host holds a cell per live object, many thousands of connections. No
+// lookaside memory; a cache of 2 pages, below the 3 at which SQLite allocates some ahead,
+// allocated as written; and 1000 changed pages, ~4 MiB, before a transaction writes some early.
+const SqliteDatabase::Connection CELL_CONNECTION = {
+  .lookaside = false,
+  // As much of the file as SQLite maps (its build's SQLITE_MAX_MMAP_SIZE), whatever the cell's
+  // capacity.
+  .mmapSize = uint64_t(1) << 40,
+  .cachePages = 2,
+  .spillPages = 1000,
+};
+
 // The actor's storage: SQLite in the namespace's directory, or in a cladefs SQLite cell in a
 // cluster on cells, or an in-memory cache over empty storage when the namespace has no directory.
 // None for an ephemeral actor.
@@ -543,7 +557,8 @@ Worker::Actor::MakeActorCacheFunc makeActorCacheFunc(kj::Own<ActorStorage::Impl>
         // shut down, fails its storage calls from now on.
         earlier->close();
       }
-      db = kj::heap<SqliteDatabase>(CELLS_VFS, name, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      db = kj::heap<SqliteDatabase>(
+          CELLS_VFS, name, kj::WriteMode::CREATE | kj::WriteMode::MODIFY, CELL_CONNECTION);
       storage->openCells.upsert(kj::str(path), db.get(), [](auto& slot, auto&& value) {
         slot = value;
       });
