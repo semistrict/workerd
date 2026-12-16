@@ -14,7 +14,9 @@ wd_js_test(
 
 wd_js_test(
     name = "cluster-multithreaded-test",
-    size = "medium",
+    # The cache join alone allows 20s. Two daemons also drain and hand off the
+    # cells before the survivor reopens them, beyond a medium test's 15s.
+    size = "large",
     data = [
         "//src/workerd/server:workerd",
         "//src/workerd/server/tests/cluster:cluster-harness_js_lib",
