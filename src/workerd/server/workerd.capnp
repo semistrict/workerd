@@ -484,7 +484,9 @@ struct ClusterConfig {
   # the daemon has it (in the host's WAL with `wal`), and the daemon uploads it to its own bucket
   # behind; a takeover takes the object's cells onto the new leader's host at its leadership
   # epoch, which fences the old leader's writes. Linux only. Every instance of the cluster sets it
-  # alike, each naming its own host's daemon. Requires single-threaded mode.
+  # alike, each naming its own host's daemon. With `--multithreaded`, the instance loads
+  # the extension and boots an embedded daemon once. Each object and its facets open their
+  # SQLite connections on the worker thread that owns the object.
 }
 
 struct ClusterCells {

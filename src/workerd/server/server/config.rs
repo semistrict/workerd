@@ -1915,7 +1915,20 @@ impl Server {
                 node
             }
             Some(ClusterInit::Worker(shared)) => {
-                Some(ClusterNode::for_worker(Rc::clone(&factory), shared)?)
+                let Some(MultithreadRole::Worker {
+                    worker_id,
+                    worker_count,
+                    ..
+                }) = &multithread
+                else {
+                    return Err(kj::failed!("cluster worker requires a worker thread"));
+                };
+                Some(ClusterNode::for_worker(
+                    Rc::clone(&factory),
+                    shared,
+                    *worker_id,
+                    *worker_count,
+                )?)
             }
             _ => None,
         };

@@ -470,6 +470,11 @@ fn is_public(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// A loop's facet writes must run on its own factory, including on a worker shard.
+fn cells_spawn(factory: &Rc<Factory>) -> cluster::CellsSpawn {
+    let factory = Rc::clone(factory);
+    Rc::new(move |task| factory.spawn_detached(task))
+}
 /// The cells `conf` keeps objects' databases in, if any (`ClusterConfig.cells`), cladefs's SQLite
 /// extension loaded into workerd's SQLite for them, its VFS registered.
 fn cells_setup(
@@ -511,10 +516,7 @@ fn cells_setup(
         wal: cells.get_wal(),
         take_over_lost_wal: cells.get_take_over_lost_wal(),
         release_wait: std::time::Duration::from_millis(cells.get_take_over_wait_ms().into()),
-        spawn: {
-            let factory = Rc::clone(factory);
-            Rc::new(move |task| factory.spawn_detached(task))
-        },
+        spawn: cells_spawn(factory),
     };
     let extension = setup
         .extension
@@ -698,12 +700,17 @@ impl ClusterNode {
     /// Builds a worker-local `ClusterNode` from the coordinator's shared handle.
     ///
     /// Shares the lease, peer table, draining deadlines, handoff concurrency limits, and handoff
-    /// set while keeping per-thread bucket, leadership, WAL capture, and idle-expiring peer RPC
-    /// state.
-    pub fn for_worker(factory: Rc<Factory>, shared: Arc<SharedClusterNode>) -> Result<Rc<Self>> {
+    /// set while keeping per-thread bucket, leadership, cell grants or WAL capture, and
+    /// idle-expiring outbound peer RPC sessions.
+    pub fn for_worker(
+        factory: Rc<Factory>,
+        shared: Arc<SharedClusterNode>,
+        worker_id: usize,
+        worker_count: usize,
+    ) -> Result<Rc<Self>> {
         let cluster = shared
             .shared
-            .open_worker()
+            .open_worker(worker_id, worker_count, cells_spawn(&factory))
             .map_err(|e| kj::failed!("cluster: {e}"))?;
         let advertise = shared.shared.address().to_owned();
         Ok(Self::from_parts(

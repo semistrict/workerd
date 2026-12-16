@@ -34,6 +34,8 @@ use crate::alarms::Index;
 use crate::azure::AzureBlob;
 use crate::cells::Cells;
 use crate::cells::CellsSetup;
+use crate::cells::SharedCells;
+use crate::cells::Spawn;
 use crate::gcs::Gcs;
 use crate::hmac_sha256;
 use crate::http::Repeat;
@@ -117,6 +119,7 @@ pub struct SharedCluster {
     peers: SharedPeers,
     limits: LeaderLimits,
     watch: Option<WatchHandle>,
+    cells: Option<SharedCells>,
 }
 
 impl SharedCluster {
@@ -131,13 +134,27 @@ impl SharedCluster {
     /// Builds a worker-local [`Cluster`] from this shared handle.
     ///
     /// Shares the node identity, lease expiry, peer table, and tier/evict concurrency limits while
-    /// keeping a per-thread bucket client, leadership cache, and WAL capture.
-    pub fn open_worker(&self) -> Result<Rc<Cluster>> {
+    /// keeping a per-thread bucket client, leadership cache, and cell grants or WAL capture.
+    pub fn open_worker(&self, index: usize, count: usize, spawn: Spawn) -> Result<Rc<Cluster>> {
+        if index >= count {
+            return Err(Error::Config(format!(
+                "invalid cluster worker {index} of {count}"
+            )));
+        }
         let bucket = open_bucket(&self.url, &self.options)?;
-        Ok(self.open_worker_with_bucket(bucket))
+        let cells = self
+            .cells
+            .as_ref()
+            .map(|cells| cells.worker(bucket.clone(), spawn, index, count));
+        Ok(self.open_worker_in(bucket, cells))
     }
 
+    #[cfg(test)]
     fn open_worker_with_bucket(&self, bucket: Bucket) -> Rc<Cluster> {
+        self.open_worker_in(bucket, None)
+    }
+
+    fn open_worker_in(&self, bucket: Bucket, cells: Option<Cells>) -> Rc<Cluster> {
         let registry = Registry::from_shared(
             bucket.clone(),
             &self.node,
@@ -154,8 +171,7 @@ impl SharedCluster {
                 2 * self.timing.lease_ms,
                 ORPHANS_EVERY_MS,
             ),
-            // ClusterConfig.cells is refused before starting the worker pool.
-            cells: None,
+            cells,
             leaders: Leaders::with_limits(bucket.clone(), self.limits.clone()),
             leadership: Leadership::new(bucket.clone(), registry.clone()),
             lessee: Lessee::Shared(self.held.clone()),
@@ -293,6 +309,7 @@ impl Cluster {
             peers: self.registry.shared(),
             limits: self.leaders.limits(),
             watch: self.lessee.watch_handle(),
+            cells: self.cells.as_ref().map(Cells::shared),
         }
     }
 

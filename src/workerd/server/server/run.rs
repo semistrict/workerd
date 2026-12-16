@@ -286,14 +286,6 @@ async fn start(
         control.listen_inspector(port);
     }
 
-    if multithread_setup.is_some()
-        && config.has_cluster()
-        && config.get_cluster().map_err(capnp_error)?.has_cells()
-    {
-        return Err(kj::failed!(
-            "--multithreaded cannot be used with cluster.cells"
-        ));
-    }
     let cluster_port = bind_cluster(config, &options).await?;
     let cluster_init = cluster_port
         .as_ref()

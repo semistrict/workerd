@@ -104,7 +104,12 @@ import { test as nodeTest } from 'node:test';
 import assert from 'node:assert';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FakeS3Thread } from './fake-s3.mjs';
-import { CELLS, CellsHost, ClusterNode } from './cluster-harness.mjs';
+import {
+  CELLS,
+  CellsHost,
+  ClusterNode,
+  objectPrefix,
+} from './cluster-harness.mjs';
 
 assert(
   env.WORKERD_BINARY !== undefined,
@@ -1418,13 +1423,6 @@ function namespaceHash(uniqueKey = 'counter-test-namespace') {
   }
   return hash.digest().subarray(0, 16).toString('base64url');
 }
-
-// Where a Durable Object's records are in the bucket: a hash of its
-// namespace's uniqueKey, then its ID.
-function objectPrefix(id, uniqueKey = 'counter-test-namespace') {
-  return `do/${namespaceHash(uniqueKey)}/${id}`;
-}
-
 test('cluster: an instance bound to a wildcard advertises --cluster-advertise', async () => {
   // Port 0 for both: the advertised address takes the port the kernel chose.
   const extraArgs = () => [
@@ -1752,32 +1750,6 @@ test('cluster: a public cluster address is refused', async () => {
     assert.doesNotMatch(stderr, /could not load deployments/, flag);
   }
   await rm(local, { recursive: true });
-});
-
-test('cluster: multithreaded workers cannot silently bypass cells', async () => {
-  await withCluster(0, async ({ bucket }) => {
-    const local = await mkdtemp(join(tmpdir(), 'workerd-cluster-'));
-    const node = new ClusterNode({
-      binary: env.WORKERD_BINARY,
-      config: env.WD_TEST_CONFIG,
-      configName: 'config',
-      localPath: local,
-      s3Port: bucket.port,
-      nodeId: 'sharded',
-      extraArgs: ['--multithreaded'],
-      env: { WORKERD_CLUSTER_CELLS_EXTENSION: 'unused.so' },
-    });
-    try {
-      await assert.rejects(node.start(), /exited before listening/);
-      assert.match(
-        node.stderr,
-        /--multithreaded cannot be used with cluster\.cells/
-      );
-    } finally {
-      await node.stop();
-      await rm(local, { recursive: true, force: true });
-    }
-  });
 });
 
 test('cluster: Durable Objects from before cluster mode are refused', async () => {

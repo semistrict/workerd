@@ -20,7 +20,9 @@
 //! channel. In cluster mode, the coordinator owns the single cluster node identity, lease thread,
 //! cluster peer port, peer listing loop, alarm index, and clustered `cache` services; each worker
 //! thread opens a worker-local `ClusterNode` sharing that lease and peer table, registers its
-//! event loop with the lease watchdog, and runs leadership, WAL capture, and drain handoff locally.
+//! event loop with the lease watchdog, and runs leadership and drain handoff locally. With cells,
+//! each worker owns its objects' SQLite connections and facet tasks, sharing the coordinator's
+//! extension and daemon. Otherwise each worker captures its own WAL.
 
 mod alarm;
 mod obstacles;

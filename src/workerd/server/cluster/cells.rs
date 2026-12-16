@@ -242,6 +242,23 @@ struct Object {
     synced: bool,
 }
 
+/// Process-wide connection details. The coordinator already loaded the SQLite VFS and
+/// booted the embedded daemon (if any). No SQLite connections or loop handles travel with it.
+#[derive(Clone)]
+pub(crate) struct SharedCells {
+    extension: Extension,
+    dormant_max: usize,
+}
+
+impl SharedCells {
+    pub(crate) fn worker(&self, bucket: Bucket, spawn: Spawn, index: usize, count: usize) -> Cells {
+        // The fixed worker pool assigns every root and its facets to the same loop. Divide
+        // the node's dormant budget among these loops without a lock in the eviction path.
+        let limit = self.dormant_max / count + usize::from(index < self.dormant_max % count);
+        Cells::on_loop(bucket, self.extension.clone(), spawn, limit)
+    }
+}
+
 /// Where an object is on this node. Every lane named in an object of `objects` or `dormant` (or
 /// `retiring`) is held, and nothing else is: an object leaving the three lets go of its holds and
 /// names (`Cells::let_go`).
@@ -275,9 +292,26 @@ impl Cells {
     /// Over the cluster's `bucket`, reaching the daemon `setup` names through the extension
     /// workerd's SQLite loaded.
     pub fn new(bucket: Bucket, setup: &CellsSetup) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::on_loop(
             bucket,
-            extension: Extension::find(setup)?,
+            Extension::find(setup)?,
+            Rc::clone(&setup.spawn),
+            dormant_max(),
+        ))
+    }
+
+    /// Only the loaded extension and the node's dormant budget cross thread boundaries.
+    pub(crate) fn shared(&self) -> SharedCells {
+        SharedCells {
+            extension: self.extension.clone(),
+            dormant_max: self.dormant_max,
+        }
+    }
+
+    fn on_loop(bucket: Bucket, extension: Extension, spawn: Spawn, dormant_max: usize) -> Self {
+        Self {
+            bucket,
+            extension,
             objects: RefCell::default(),
             opened: RefCell::default(),
             retiring: RefCell::default(),
@@ -285,9 +319,9 @@ impl Cells {
             turns: RefCell::default(),
             unrecorded: Rc::default(),
             serial: std::cell::Cell::new(0),
-            dormant_max: dormant_max(),
-            spawn: Rc::clone(&setup.spawn),
-        })
+            dormant_max,
+            spawn,
+        }
     }
 
     fn next_serial(&self) -> u64 {
