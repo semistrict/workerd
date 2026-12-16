@@ -426,8 +426,8 @@ export class CellsHost {
     const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
     const host = new CellsHost(dir, embedded, s3Port);
     const data = join(root, `cells${i}`);
-    for (const sub of ['disk0', 'wal'])
-      await mkdir(join(data, sub), { recursive: true });
+    // cladefs stores the WAL on the managed disk alongside the cells.
+    await mkdir(join(data, 'disk0'), { recursive: true });
     await mkdir(join(root, 'cells-bucket'), { recursive: true });
     const config = host.config;
     await writeFile(
@@ -452,8 +452,6 @@ export class CellsHost {
         // host's cgroup v2 and capabilities a test's sandbox has none of.
         '[memory]',
         `bytes = "${memory}"`,
-        '[wal]',
-        `dir = "${join(data, 'wal')}"`,
         '[[disks]]',
         'id = "disk0"',
         `path = "${join(data, 'disk0')}"`,
