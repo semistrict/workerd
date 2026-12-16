@@ -240,8 +240,8 @@ impl Extension {
 
     /// Returns once the commits so far of the database open as `name` are durable, if the cells
     /// are the embedded daemon's, whose commits are ordered as made and durable once it says
-    /// (`sqlite_cladefs_durable`): waits of many objects' commits end together, at one sync of the
-    /// host's WAL. A database not open, or made durable as it commits, has nothing to wait for.
+    /// (`sqlite_cladefs_durable`). Waits for different objects can overlap. A database not
+    /// open, or made durable as it commits, has nothing to wait for.
     pub(crate) async fn durable(&self, name: &str) -> Result<()> {
         let Daemon::Embedded { durable, .. } = &self.daemon else {
             return Ok(());

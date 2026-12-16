@@ -758,7 +758,7 @@ impl Cells {
             return Err(Error::Replica(format!("{key}: its facets' records: {e}")));
         }
         // Its lanes' commits durable, an embedded daemon's cells' being ordered as made: each a
-        // wait of its own, many objects' ending together at one sync of the host's WAL.
+        // wait of its own, which can overlap other objects' waits.
         let names: Vec<String> = match self.objects.borrow().get(&key) {
             Some(object) => object
                 .lanes
