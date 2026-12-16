@@ -6,6 +6,7 @@
 // a workerd instance (`ClusterNode`), and with cells a cladefs daemon beside it (`CellsHost`).
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { connect } from 'node:net';
@@ -13,6 +14,18 @@ import { join } from 'node:path';
 import { env } from 'node:process';
 import assert from 'node:assert';
 import { setTimeout as sleep } from 'node:timers/promises';
+
+// Where a Durable Object's records are in the bucket: a hash of its
+// namespace's uniqueKey, then its ID.
+export function objectPrefix(id, uniqueKey = 'counter-test-namespace') {
+  const hash = createHash('sha256');
+  for (const part of ['workerd cluster namespace v1', '', uniqueKey]) {
+    const length = Buffer.alloc(8);
+    length.writeBigUInt64BE(BigInt(Buffer.byteLength(part)));
+    hash.update(length).update(part);
+  }
+  return `do/${hash.digest().subarray(0, 16).toString('base64url')}/${id}`;
+}
 
 // The fd a node announces its ports on (`--control-fd`).
 const CONTROL_FD = 3;

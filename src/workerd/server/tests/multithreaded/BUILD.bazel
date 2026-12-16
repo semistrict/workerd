@@ -17,7 +17,7 @@ wd_js_test(
     size = "medium",
     data = [
         "//src/workerd/server:workerd",
-        "//src/workerd/server/tests/cluster:fake-s3_js_lib",
+        "//src/workerd/server/tests/cluster:cluster-harness_js_lib",
     ],
     entry_point = "cluster-multithreaded-test.mjs",
     env = {"WORKERD_BINARY": "$(rootpath //src/workerd/server:workerd)"},

@@ -34,6 +34,8 @@ use crate::alarms::Index;
 use crate::azure::AzureBlob;
 use crate::cells::Cells;
 use crate::cells::CellsSetup;
+use crate::cells::SharedCells;
+use crate::cells::Spawn;
 use crate::gcs::Gcs;
 use crate::hmac_sha256;
 use crate::http::Repeat;
@@ -113,6 +115,7 @@ pub struct SharedCluster {
     held: Held,
     peers: SharedPeers,
     watch: Option<WatchHandle>,
+    cells: Option<SharedCells>,
 }
 
 impl SharedCluster {
@@ -125,8 +128,13 @@ impl SharedCluster {
     }
 
     /// Builds a worker-local [`Cluster`] sharing this process's node identity, lease expiry, and
-    /// peer table, with its own bucket client, leadership cache, and WAL capture.
-    pub fn open_worker(&self) -> Result<Rc<Cluster>> {
+    /// peer table, with its own bucket client, leadership cache, and cell grants or WAL capture.
+    pub fn open_worker(&self, index: usize, count: usize, spawn: Spawn) -> Result<Rc<Cluster>> {
+        if index >= count {
+            return Err(Error::Config(format!(
+                "invalid cluster worker {index} of {count}"
+            )));
+        }
         let bucket = open_bucket(&self.url, &self.options)?;
         let registry = Registry::from_shared(
             bucket.clone(),
@@ -144,8 +152,10 @@ impl SharedCluster {
                 2 * self.timing.lease_ms,
                 ORPHANS_EVERY_MS,
             ),
-            // ClusterConfig.cells is refused before starting the worker pool.
-            cells: None,
+            cells: self
+                .cells
+                .as_ref()
+                .map(|cells| cells.worker(bucket.clone(), spawn, index, count)),
             leaders: Leaders::new(bucket.clone()),
             leadership: Leadership::new(bucket.clone(), registry.clone()),
             lessee: Lessee::Shared(self.held.clone()),
@@ -282,6 +292,7 @@ impl Cluster {
             held: self.lessee.held().clone(),
             peers: self.registry.shared(),
             watch: self.lessee.watch_handle(),
+            cells: self.cells.as_ref().map(Cells::shared),
         }
     }
 

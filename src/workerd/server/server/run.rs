@@ -218,13 +218,6 @@ async fn start(
     // lease record.
     let cluster_port = if config.has_cluster() {
         let conf = config.get_cluster().map_err(capnp_error)?;
-        // Cell grants and the task spawner belong to one event loop. Worker-local clusters
-        // would otherwise open the same objects using the ordinary cluster log.
-        if multithread_setup.is_some() && conf.has_cells() {
-            return Err(kj::failed!(
-                "--multithreaded cannot be used with cluster.cells"
-            ));
-        }
         let (address, advertise) = (&options.cluster_address, &options.cluster_advertise);
         Some(cluster::bind(conf, address.as_deref(), advertise.as_deref()).await?)
     } else {

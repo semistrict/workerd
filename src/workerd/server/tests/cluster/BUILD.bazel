@@ -2,8 +2,11 @@ load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library")
 load("//:build/wd_js_test.bzl", "wd_js_test")
 
 js_library(
-    name = "fake-s3_js_lib",
-    srcs = ["fake-s3.mjs"],
+    name = "cluster-harness_js_lib",
+    srcs = [
+        "cluster-harness.mjs",
+        "fake-s3.mjs",
+    ],
     visibility = ["//src/workerd/server/tests/multithreaded:__pkg__"],
 )
 

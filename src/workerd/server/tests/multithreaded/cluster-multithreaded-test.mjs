@@ -27,6 +27,7 @@ import { join } from 'node:path';
 import { env, platform } from 'node:process';
 import { test } from 'node:test';
 
+import { CELLS, CellsHost, objectPrefix } from '../cluster/cluster-harness.mjs';
 import { FakeS3Server } from '../cluster/fake-s3.mjs';
 
 assert.ok(env.WORKERD_BINARY, 'WORKERD_BINARY must be set');
@@ -69,6 +70,7 @@ export class Counter extends DurableObject {
       nodeId: this.env.NODE_ID,
       isolateId: getIsolateId(),
       idName: this.ctx.id.name,
+      id: this.ctx.id.toString(),
       count: next,
     };
   }
@@ -375,6 +377,7 @@ async function startClusterNode({
   cachePath,
   s3Port,
   nodeId,
+  host,
 }) {
   const args = [
     'serve',
@@ -391,6 +394,7 @@ async function startClusterNode({
     stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     env: {
       ...env,
+      ...host?.env,
       KJ_CLEAN_SHUTDOWN: '1',
       NODE_ID: nodeId,
       AWS_ENDPOINT_URL: `http://127.0.0.1:${s3Port}`,
@@ -486,15 +490,23 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
   await s3.listen();
   const helper = await startHelperServer();
 
+  const hosts = [];
   let node0 = null;
   let node1 = null;
   try {
+    if (CELLS) {
+      const embedded = env.CLUSTER_CELLS_EMBEDDED === '1';
+      for (const i of [0, 1]) {
+        hosts.push(await CellsHost.start(dir, i, { embedded }));
+      }
+    }
     node0 = await startClusterNode({
       configPath,
       localPath: disk0,
       cachePath: cache0,
       s3Port: s3.port,
       nodeId: 'node0',
+      host: hosts[0],
     });
     node1 = await startClusterNode({
       configPath,
@@ -502,6 +514,7 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
       cachePath: cache1,
       s3Port: s3.port,
       nodeId: 'node1',
+      host: hosts[1],
     });
 
     // 1. Stateless pool scales concurrently across multiple isolates in cluster mode.
@@ -530,17 +543,34 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
     //    from node1 with consistent SQLite counts.
     const shardIsolates = new Set();
     const names = Array.from({ length: 8 }, (_, i) => `do-${i}`);
-    for (const name of names) {
-      const r0 = await fetchJson(node0.httpPort, `/inc?name=${name}`);
+    const roots = new Map();
+    const first = await Promise.all(
+      names.map((name) => fetchJson(node0.httpPort, `/inc?name=${name}`))
+    );
+    for (const [i, r0] of first.entries()) {
       assert.equal(r0.status, 200, JSON.stringify(r0.body));
       assert.equal(r0.body.nodeId, 'node0');
       assert.equal(r0.body.count, 1);
       shardIsolates.add(r0.body.isolateId);
+      if (CELLS) {
+        // A counter alone would pass if a worker silently used the log store.
+        const prefix = objectPrefix(r0.body.id, 'mt-cluster-counter');
+        const url = `http://127.0.0.1:${s3.port}/wdtest/cluster/v1/${prefix}/cells/db`;
+        const record = await fetch(url);
+        assert.equal(record.status, 200, names[i]);
+        const cell = await record.text();
+        assert.match(cell, /^[^/]+\/[^/]+$/);
+        roots.set(url, cell);
+      }
     }
     assert.ok(
       shardIsolates.size >= 2,
       `expected DOs on node0 to shard across >= 2 isolates, got ${shardIsolates.size}`
     );
+
+    if (CELLS) {
+      assert.equal(new Set(roots.values()).size, names.length);
+    }
 
     // Cross-node forwarding to node0's leader preserves SQLite state.
     const fwd = await fetchJson(node1.httpPort, '/inc?name=do-0');
@@ -635,18 +665,31 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
       // If node1's peer listing has not yet observed node0's deregistration, the first call
       // hits the stale cached route to node0, forgets it, and fails as retryable; the next
       // call claims do-0 on node1 (matching cluster-test.mjs).
-      let afterDrain = await fetchJson(node1.httpPort, '/inc?name=do-0');
-      if (afterDrain.status === 500) {
-        assert.equal(
-          afterDrain.body.retryable,
-          true,
-          JSON.stringify(afterDrain.body)
-        );
-        afterDrain = await fetchJson(node1.httpPort, '/inc?name=do-0');
-      }
-      assert.equal(afterDrain.status, 200, JSON.stringify(afterDrain.body));
-      assert.equal(afterDrain.body.nodeId, 'node1');
+      const onSurvivor = async (path) => {
+        let result = await fetchJson(node1.httpPort, path);
+        if (result.status === 500) {
+          assert.equal(result.body.retryable, true, JSON.stringify(result.body));
+          result = await fetchJson(node1.httpPort, path);
+        }
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+        assert.equal(result.body.nodeId, 'node1');
+        return result;
+      };
+      const afterDrain = await onSurvivor('/inc?name=do-0');
       assert.equal(afterDrain.body.count, 3);
+
+      // Reopen the other shards on the survivor, including the object that was aborted.
+      if (CELLS) {
+        for (const name of names.slice(1)) {
+          const restored = await onSurvivor(`/get?name=${name}`);
+          assert.equal(restored.body.count, name === 'do-1' ? 2 : 1, name);
+        }
+        for (const [url, cell] of roots) {
+          const record = await fetch(url);
+          assert.equal(record.status, 200);
+          assert.equal(await record.text(), cell);
+        }
+      }
 
       const exit1 = await node1.stop('SIGTERM');
       assert.deepEqual(exit1, { code: 0, signal: null });
@@ -656,6 +699,7 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
   } finally {
     await node0?.stop('SIGTERM').catch(() => {});
     await node1?.stop('SIGTERM').catch(() => {});
+    await Promise.all(hosts.map((host) => host.stop()));
     await helper.close();
     await s3.close();
     await rm(dir, { recursive: true, force: true });
