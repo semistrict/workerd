@@ -495,8 +495,8 @@ struct ClusterCells {
   # The most bytes a cell holds: an object's database, or a facet's.
 
   wal @5 :Bool = true;
-  # Whether a commit waits for the host's WAL (the daemon's `[wal].dir`), surviving the host's
-  # crash, rather than the daemon's memory alone.
+  # Whether a commit waits for the host's WAL. This requires a managed disk that survives
+  # host loss, configured with `durable = true` in the daemon's [[disks]] entry.
 
   takeOverLostWal @6 :Bool = false;
   # With `wal`, an object whose last leader's host died holds its newest commits in that host's

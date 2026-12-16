@@ -427,6 +427,7 @@ export class CellsHost {
         `bytes = "${memory}"`,
         '[[disks]]',
         'id = "disk0"',
+        'durable = true',
         `path = "${join(data, 'disk0')}"`,
         '',
       ].join('\n')
