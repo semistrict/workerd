@@ -144,6 +144,8 @@ impl SharedCluster {
                 2 * self.timing.lease_ms,
                 ORPHANS_EVERY_MS,
             ),
+            // ClusterConfig.cells is refused before starting the worker pool.
+            cells: None,
             leaders: Leaders::new(bucket.clone()),
             leadership: Leadership::new(bucket.clone(), registry.clone()),
             lessee: Lessee::Shared(self.held.clone()),

@@ -1668,6 +1668,32 @@ test('cluster: a public cluster address is refused', async () => {
   await rm(local, { recursive: true });
 });
 
+test('cluster: multithreaded workers cannot silently bypass cells', async () => {
+  await withCluster(0, async ({ bucket }) => {
+    const local = await mkdtemp(join(tmpdir(), 'workerd-cluster-'));
+    const node = new ClusterNode({
+      binary: env.WORKERD_BINARY,
+      config: env.WD_TEST_CONFIG,
+      configName: 'config',
+      localPath: local,
+      s3Port: bucket.port,
+      nodeId: 'sharded',
+      extraArgs: ['--multithreaded'],
+      env: { WORKERD_CLUSTER_CELLS_EXTENSION: 'unused.so' },
+    });
+    try {
+      await assert.rejects(node.start(), /exited before listening/);
+      assert.match(
+        node.stderr,
+        /--multithreaded cannot be used with cluster\.cells/
+      );
+    } finally {
+      await node.stop();
+      await rm(local, { recursive: true, force: true });
+    }
+  });
+});
+
 test('cluster: Durable Objects from before cluster mode are refused', async () => {
   await withCluster(1, async ({ bucket }) => {
     const local = await mkdtemp(join(tmpdir(), 'workerd-cluster-'));
