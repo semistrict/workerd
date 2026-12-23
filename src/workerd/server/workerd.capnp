@@ -511,8 +511,8 @@ struct ClusterCells {
   # The most bytes a cell holds: an object's database, or a facet's.
 
   wal @5 :Bool = true;
-  # Whether a commit waits for the host's WAL. This requires a managed disk that survives
-  # host loss, configured with `durable = true` in the daemon's [[disks]] entry.
+  # Whether a commit waits for cladefs's distributed Peer WAL (replicated to a backup peer host,
+  # configured with `[peers].address` in cladefs.toml) before acknowledgement.
 
   takeOverLostWal @6 :Bool = false;
   # With `wal`, an object whose last leader's host died holds its newest commits in that host's

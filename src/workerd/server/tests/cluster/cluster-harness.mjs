@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { env } from 'node:process';
 import assert from 'node:assert';
@@ -423,6 +423,76 @@ export class CellsHost {
     return join(this.#dir, 'cladefs.toml');
   }
 
+  // Reserves `count` distinct loopback TCP ports for cladefsd peer listeners.
+  static async #reservePorts(count) {
+    const servers = [];
+    try {
+      for (let i = 0; i < count; i++) {
+        const server = createServer();
+        await new Promise((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(0, '127.0.0.1', resolve);
+        });
+        servers.push(server);
+      }
+      return servers.map((s) => s.address().port);
+    } finally {
+      await Promise.all(
+        servers.map((s) => new Promise((resolve) => s.close(resolve)))
+      );
+    }
+  }
+
+  // Starts `count` cladefs hosts for a cluster plus one standalone backup peer, all peered on
+  // loopback for cladefs's distributed Peer WAL (`[peers].address`, `insecure_disable_mtls`).
+  // Returns `[host0, ..., host_{count-1}, backup]`; callers stop every returned host on teardown.
+  static async startCluster(
+    root,
+    count,
+    { memory = '256MiB', embedded = false, uploadInterval, s3Port } = {}
+  ) {
+    const total = count + 1;
+    const ports = await CellsHost.#reservePorts(total);
+    const addresses = ports.map((port) => `127.0.0.1:${port}`);
+    const bucketUrl =
+      s3Port === undefined
+        ? `file://${join(root, 'cells-bucket')}/`
+        : 's3://wdtest/cells0/';
+    const hosts = [];
+    try {
+      // Start the standalone backup peer first so Peer WAL has a live target even before
+      // embedded node daemons boot (and after any node stops or is killed).
+      const backup = await CellsHost.start(root, count, {
+        memory: '128MiB',
+        embedded: false,
+        uploadInterval,
+        s3Port,
+        bucketUrl,
+        peerAddress: addresses[count],
+        peers: addresses.slice(0, count),
+      });
+      hosts.push(backup);
+      const nodeHosts = [];
+      for (let i = 0; i < count; i++) {
+        const host = await CellsHost.start(root, i, {
+          memory,
+          embedded,
+          uploadInterval,
+          s3Port,
+          bucketUrl,
+          peerAddress: addresses[i],
+          peers: addresses.filter((_, j) => j !== i),
+        });
+        nodeHosts.push(host);
+        hosts.push(host);
+      }
+      return [...nodeHosts, backup];
+    } catch (err) {
+      for (const host of hosts) await host.stop().catch(() => {});
+      throw err;
+    }
+  }
+
   // Starts host `i` of the cluster in `root`, once its control socket answers, its memory budget
   // `memory` bytes (a size cladefs's config takes, as "256MiB"), its cells' commits uploaded at
   // most `uploadInterval` seconds after they are made, if given (else cladefs's default). An
@@ -431,7 +501,15 @@ export class CellsHost {
   static async start(
     root,
     i,
-    { memory = '256MiB', embedded = false, uploadInterval, s3Port } = {}
+    {
+      memory = '256MiB',
+      embedded = false,
+      uploadInterval,
+      s3Port,
+      bucketUrl,
+      peerAddress,
+      peers = [],
+    } = {}
   ) {
     // A socket's path is short (SUN_LEN): a directory of the system's own. The disk and WAL are
     // in `root`, the caller's, as the system's may be a tmpfs, which cladefs refuses (it reads and
@@ -439,10 +517,15 @@ export class CellsHost {
     const dir = await mkdtemp(join(tmpdir(), `cells${i}-`));
     const host = new CellsHost(dir, embedded, s3Port);
     const data = join(root, `cells${i}`);
-    // cladefs stores the WAL on the managed disk alongside the cells.
+    // cladefs stores cells and process-scoped Peer WAL scratch on the managed disk.
     await mkdir(join(data, 'disk0'), { recursive: true });
     await mkdir(join(root, 'cells-bucket'), { recursive: true });
     const config = host.config;
+    const url =
+      bucketUrl ??
+      (s3Port === undefined
+        ? `file://${join(root, 'cells-bucket')}/`
+        : `s3://wdtest/cells${i}/`);
     await writeFile(
       config,
       [
@@ -454,10 +537,8 @@ export class CellsHost {
         '[bucket]',
         // The fake S3 at `s3Port`, if given (the cluster's own bucket server, which keeps its
         // objects in memory), else a directory, which syncs each object it writes on the disk
-        // the cells and their WAL are on.
-        s3Port === undefined
-          ? `url = "file://${join(root, 'cells-bucket')}/"`
-          : `url = "s3://wdtest/cells${i}/"`,
+        // the cells are on.
+        `url = "${url}"`,
         ...(uploadInterval === undefined
           ? []
           : [`upload_interval_secs = ${uploadInterval}`]),
@@ -465,9 +546,16 @@ export class CellsHost {
         // host's cgroup v2 and capabilities a test's sandbox has none of.
         '[memory]',
         `bytes = "${memory}"`,
+        ...(peerAddress === undefined
+          ? []
+          : [
+              '[peers]',
+              `address = "${peerAddress}"`,
+              `peers = [${peers.map((p) => JSON.stringify(p)).join(', ')}]`,
+              'insecure_disable_mtls = true',
+            ]),
         '[[disks]]',
         'id = "disk0"',
-        'durable = true',
         `path = "${join(data, 'disk0')}"`,
         '',
       ].join('\n')

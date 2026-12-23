@@ -290,26 +290,26 @@ async function start(mode, root) {
   const s3 = new FakeS3Server({ dialect: 's3' });
   await s3.listen();
   const cells = ['cells', 'embedded'].includes(mode)
-    ? await CellsHost.start(root, 0, {
+    ? await CellsHost.startCluster(root, 1, {
         memory: CELLS_MEMORY,
         embedded: mode === 'embedded',
         uploadInterval: UPLOAD_INTERVAL,
         s3Port: CELLS_BUCKET === 's3' ? s3.port : undefined,
       })
-    : null;
+    : [];
   const workerd = new ClusterNode({
     ...node,
     s3Port: s3.port,
-    env: cells?.env ?? {},
+    env: cells[0]?.env ?? {},
   });
   await workerd.start();
   return {
     workerd,
     // A daemon of its own, to sample: an embedded one is workerd's.
-    cladefsd: mode === 'cells' ? cells : null,
+    cladefsd: mode === 'cells' ? cells[0] : null,
     stop: async () => {
       await workerd.stop({ signal: 'SIGKILL' });
-      await cells?.stop();
+      for (const host of cells) await host.stop();
       s3.close();
     },
   };

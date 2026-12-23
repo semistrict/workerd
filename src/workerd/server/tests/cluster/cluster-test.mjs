@@ -575,10 +575,14 @@ async function withCluster(
   const nodeKeys = new Map();
   try {
     await before(bucket);
-    for (let i = 0; CELLS && i < numNodes; i++) {
+    if (CELLS) {
       // With CLUSTER_CELLS_EMBEDDED=1, each node embeds its daemon (`daemonConfig`), its cells'
       // commits made durable together behind the output gate.
-      hosts.push(await CellsHost.start(root, i, { embedded: EMBEDDED }));
+      hosts.push(
+        ...(await CellsHost.startCluster(root, numNodes, {
+          embedded: EMBEDDED,
+        }))
+      );
     }
     for (let i = 0; i < numNodes; i++) {
       const localPath = join(root, `node${i}`);

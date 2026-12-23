@@ -33,7 +33,7 @@ import { env, platform } from 'node:process';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 
-import { CELLS, CellsHost, objectPrefix } from '../cluster/cluster-harness.mjs';
+import { CELLS, CellsHost } from '../cluster/cluster-harness.mjs';
 import { FakeS3Server } from '../cluster/fake-s3.mjs';
 
 assert.ok(env.WORKERD_BINARY, 'WORKERD_BINARY must be set');
@@ -675,9 +675,7 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
   try {
     if (CELLS) {
       const embedded = env.CLUSTER_CELLS_EMBEDDED === '1';
-      for (const i of [0, 1]) {
-        hosts.push(await CellsHost.start(dir, i, { embedded }));
-      }
+      hosts.push(...(await CellsHost.startCluster(dir, 2, { embedded })));
     }
     node0 = await startClusterNode({
       configPath,
@@ -1036,7 +1034,11 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
       assert.equal(brk.status, 500, JSON.stringify(brk.body));
     }
     for (const d of dormantPair) {
-      await node0.waitForStderr(new RegExp(`/${d.id} epoch 1 dormant at \\d+`));
+      await node0.waitForStderr(
+        CELLS
+          ? new RegExp(`/${d.id} evicted at epoch 1:`)
+          : new RegExp(`/${d.id} epoch 1 dormant at \\d+`)
+      );
     }
 
     for (const d of dormantPair) {
@@ -1060,7 +1062,11 @@ test('workerd serve --multithreaded works in cluster mode across nodes', async (
       );
       // No session 2 (`zd`) snapshot should have been created.
       assert.deepEqual(await s3ListKeys(s3.port, `${prefix}/snapshot/zd/`), []);
-      await node0.waitForStderr(new RegExp(`/${d.id} epoch 1 resumes at \\d+`));
+      await node0.waitForStderr(
+        CELLS
+          ? new RegExp(`/${d.id} epoch 1 resumes on \\d+ cells`)
+          : new RegExp(`/${d.id} epoch 1 resumes at \\d+`)
+      );
     }
 
     // 5. Clustered Cache API (proxied from worker threads to coordinator) shares entries
